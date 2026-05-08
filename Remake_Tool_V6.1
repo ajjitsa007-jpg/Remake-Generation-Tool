@@ -1,0 +1,2573 @@
+"""
+Generic Remake Tool V6  — Full Rewrite with Activity Log
+=========================================================
+New features in this version:
+  ✔ Checkbox column in left panel — click to select ICCIDs for remake
+  ✔ Left panel NEVER clears when >> is clicked (records stay visible)
+  ✔ Right panel = live view of all checked records
+  ✔ >> marks highlighted rows as checked; << unchecks selected right-panel rows
+  ✔ Click ☑ header = toggle all visible records checked/unchecked
+  ✔ Full original CSV row data stored with each record
+  ✔ Generate IN File  — selected ICCIDs with full original row data (for remake production)
+  ✔ Generate Remove CSV — remaining ICCIDs with full original row (original minus remake)
+  ✔ Generate CMS Excel — multiple files (48 per file) when >48 ICCIDs selected
+  ✔ Logo inserted into A1:I3 of CMS Excel from D:\\Logo.png
+  ✔ Header-fill popup before CMS Excel generation
+  ✔ Window icon from D:\\Logo.png on all windows
+  ✔ Full Activity Log — all user actions, file operations, errors, card reads logged to file & UI viewer (READ-ONLY)
+  ✔ Complete User Management — Create users, modify, delete, change password (Admin only)
+
+Install:
+    pip install openpyxl cryptography pyscard pillow
+"""
+
+import os, csv, json, hashlib, secrets, datetime, tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from cryptography.fernet import Fernet
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
+try:
+    from PIL import Image, ImageTk
+    PIL_OK = True
+except ImportError:
+    PIL_OK = False
+
+try:
+    from smartcard.System import readers as sc_readers
+    from smartcard.Exceptions import CardConnectionException, NoCardException
+    SMARTCARD_OK = True
+except ImportError:
+    SMARTCARD_OK = False
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
+OUTPUT_PATH       = r"D:\REMAKE-OUTPUT"
+LOGO_GIF          = r"D:\logo.gif"
+LOGO_PNG          = r"D:\Logo.png"
+MASTER_EXCEL_PATH = r"D:\CMS-PRD-F52_Remake_Batch_Card.xlsx"
+LOG_FILE          = r"D:\REMAKE-OUTPUT\activity_log.csv"   # activity log path
+
+ICCID_LEN       = 20
+ICCID_POSITIONS = {"EMP": 0, "GSM 5K": 1, "GSM 10K": 1, "GSM 10K HALF": 2}
+USERS_FILE = "users.enc"
+KEY_FILE   = "store.key"
+
+ROLES       = ["Remake Generator", "IPA Person", "Admin"]
+ROLE_COLORS = {
+    "Remake Generator": "#2563eb",
+    "IPA Person":       "#16a34a",
+    "Admin":            "#dc2626",
+}
+FONT       = ("Segoe UI", 9)
+FONT_B     = ("Segoe UI", 9, "bold")
+FONT_TITLE = ("Segoe UI", 12, "bold")
+BG         = "#f5f5f7"
+ACCENT     = "#1d4ed8"
+
+# CMS template layout (verified from file)
+CMS_P1_START = 10;  CMS_P1_END = 34   # 25 slots
+CMS_P2_START = 36;  CMS_P2_END = 58   # 23 slots
+CMS_MAX = (CMS_P1_END - CMS_P1_START + 1) + (CMS_P2_END - CMS_P2_START + 1)  # 48
+
+CMS_COL_SRNO  = 1   # A  merged A:B
+CMS_COL_ICCID = 3   # C  merged C:O
+CMS_COL_GENBY = 16  # P  merged P:Q
+
+# CMS header fields — (key, label, row, col, is_auto)
+# Note: emp_id is handled separately and written to each ICCID row
+CMS_HEADER_FIELDS = [
+    ("sof_no",        "SOF No.",               4,  4, False),
+    ("customer_name", "Customer Name",          4, 16, False),
+    ("perso_batch",   "Perso Batch Name/No.",   4, 29, False),
+    ("date_time",     "Date & Time",            4, 41, True ),
+    ("product_name",  "Product Name",           5,  5, False),
+    ("circle",        "Circle",                 5, 27, False),
+    ("shift",         "Shift",                  5, 41, False),
+    ("batch_qty",     "Batch Quantity",         6, 28, False),
+    ("machine_name",  "Machine Name",           7, 28, False),
+    ("polf_no",       "POLF No.",               7, 40, False),
+]
+
+# Activity log event categories
+LOG_CAT = {
+    "LOGIN":     "#1d4ed8",
+    "LOGOUT":    "#6b7280",
+    "FILE":      "#7c3aed",
+    "CARD":      "#d97706",
+    "SELECT":    "#0891b2",
+    "GENERATE":  "#16a34a",
+    "SEARCH":    "#2563eb",
+    "USER_MGMT": "#dc2626",
+    "ERROR":     "#dc2626",
+    "INFO":      "#374151",
+    "SYSTEM":    "#6b7280",
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ACTIVITY LOGGER (READ-ONLY LOGGING)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ActivityLogger:
+    """
+    Singleton-style activity logger.
+    Writes entries to a CSV log file and maintains an in-memory list
+    that the log viewer UI reads from.
+    LOG IS READ-ONLY — no edit capability.
+    """
+    _entries: list = []          # in-memory log  [{ts, cat, user, detail, extra}]
+    _session: dict = {}          # current session info
+    _listeners: list = []        # callback functions to notify on new entry
+
+    @classmethod
+    def set_session(cls, session: dict):
+        cls._session = session or {}
+
+    @classmethod
+    def _ensure_log_dir(cls):
+        try:
+            log_dir = os.path.dirname(LOG_FILE)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+        except Exception:
+            pass
+
+    @classmethod
+    def log(cls, category: str, detail: str, extra: str = "", user: str = ""):
+        """
+        Add a log entry (APPEND ONLY — no editing or deletion).
+        category: one of LOG_CAT keys (LOGIN, FILE, CARD, SELECT, GENERATE, etc.)
+        detail:   human-readable description of the action
+        extra:    optional extra info (file path, ICCID, count, etc.)
+        user:     override user; defaults to session user1
+        """
+        ts   = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sess = cls._session
+        if not user:
+            user = sess.get("user1", "system")
+        role = sess.get("role1", "")
+        user2 = sess.get("user2", "")
+
+        entry = {
+            "ts":      ts,
+            "cat":     category.upper(),
+            "user":    user,
+            "role":    role,
+            "user2":   user2,
+            "detail":  detail,
+            "extra":   extra,
+        }
+        cls._entries.append(entry)
+
+        # Write to CSV (append only)
+        cls._ensure_log_dir()
+        try:
+            write_header = not os.path.isfile(LOG_FILE)
+            with open(LOG_FILE, "a", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=["ts","cat","user","role","user2","detail","extra"])
+                if write_header:
+                    w.writeheader()
+                w.writerow(entry)
+        except Exception:
+            pass   # log file write failures are non-fatal
+
+        # Notify any UI listeners
+        for cb in cls._listeners:
+            try:
+                cb(entry)
+            except Exception:
+                pass
+
+    @classmethod
+    def add_listener(cls, callback):
+        """Register a callback(entry) that fires on every new log entry."""
+        cls._listeners.append(callback)
+
+    @classmethod
+    def remove_listener(cls, callback):
+        if callback in cls._listeners:
+            cls._listeners.remove(callback)
+
+    @classmethod
+    def get_all(cls, filter_cat="ALL", filter_user="ALL", search=""):
+        """Return filtered copy of entries (newest first). READ-ONLY view."""
+        entries = list(reversed(cls._entries))
+        if filter_cat != "ALL":
+            entries = [e for e in entries if e["cat"] == filter_cat]
+        if filter_user != "ALL":
+            entries = [e for e in entries if e["user"] == filter_user]
+        if search:
+            s = search.lower()
+            entries = [e for e in entries
+                       if s in e["detail"].lower()
+                       or s in e["extra"].lower()
+                       or s in e["user"].lower()]
+        return entries
+
+    @classmethod
+    def export_to_csv(cls, path: str):
+        """Export all log entries to a new CSV file (export only, not edit)."""
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=["ts","cat","user","role","user2","detail","extra"])
+                w.writeheader()
+                w.writerows(cls._entries)
+            return ""
+        except Exception as e:
+            return str(e)
+
+    @classmethod
+    def stats(cls):
+        """Return dict of category counts."""
+        counts = {}
+        for e in cls._entries:
+            counts[e["cat"]] = counts.get(e["cat"], 0) + 1
+        return counts
+
+
+# Convenience shorthand
+def _log(cat, detail, extra="", user=""):
+    ActivityLogger.log(cat, detail, extra, user)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LOGO
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_logo(max_h=44):
+    try:
+        if os.path.exists(LOGO_GIF):
+            raw = tk.PhotoImage(file=LOGO_GIF)
+            s   = max(1, raw.height() // max_h)
+            return raw.subsample(s, s) if s > 1 else raw
+        if PIL_OK and os.path.exists(LOGO_PNG):
+            pil = Image.open(LOGO_PNG).convert("RGBA")
+            if pil.height > max_h:
+                r = max_h / pil.height
+                pil = pil.resize((int(pil.width * r), max_h), Image.LANCZOS)
+            return ImageTk.PhotoImage(pil)
+    except Exception:
+        pass
+    return None
+
+
+def set_window_icon(win):
+    try:
+        if PIL_OK and os.path.exists(LOGO_PNG):
+            pil = Image.open(LOGO_PNG).convert("RGBA").resize((32, 32), Image.LANCZOS)
+            ico = ImageTk.PhotoImage(pil)
+        elif os.path.exists(LOGO_GIF):
+            ico = tk.PhotoImage(file=LOGO_GIF)
+        else:
+            return
+        win.iconphoto(False, ico)
+        win._icon_ref = ico
+    except Exception:
+        pass
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CREDENTIAL STORE WITH FULL USER MANAGEMENT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fernet():
+    if not os.path.exists(KEY_FILE):
+        with open(KEY_FILE, "wb") as f:
+            f.write(Fernet.generate_key())
+    with open(KEY_FILE, "rb") as f:
+        return Fernet(f.read())
+
+def _load_users():
+    if not os.path.exists(USERS_FILE): return {}
+    try:   return json.loads(_fernet().decrypt(open(USERS_FILE,"rb").read()))
+    except: return {}
+
+def _save_users(u):
+    with open(USERS_FILE,"wb") as f:
+        f.write(_fernet().encrypt(json.dumps(u).encode()))
+
+def _hash(pw, salt):
+    return hashlib.sha256((salt+pw).encode()).hexdigest()
+
+def add_user(username, password, role):
+    """Add a new user - Admin only"""
+    if not username.strip(): return "Username cannot be blank."
+    if len(password) < 6: return "Password must be at least 6 characters."
+    u = _load_users()
+    if username in u: return f"User '{username}' already exists."
+    salt = secrets.token_hex(16)
+    u[username] = {"salt":salt,"hash":_hash(password,salt),"role":role,"active":True}
+    _save_users(u)
+    _log("USER_MGMT", f"User added: '{username}' [{role}]", f"Added by: {ActivityLogger._session.get('user1','')}")
+    return ""
+
+def update_user(username, new_role=None, active=None):
+    """Update user role or active status - Admin only"""
+    u = _load_users()
+    if username not in u: return "User not found."
+    if new_role is not None:
+        u[username]["role"] = new_role
+    if active is not None:
+        u[username]["active"] = active
+    _save_users(u)
+    _log("USER_MGMT", f"User updated: '{username}'", f"Role: {new_role}, Active: {active}")
+    return ""
+
+def change_password(username, old_pw, new_pw):
+    """Change user password (self or admin can change)"""
+    u = _load_users()
+    rec = u.get(username)
+    if not rec: return "User not found."
+    
+    # If admin is changing password for another user, skip old password check
+    session = ActivityLogger._session
+    is_admin = session.get("role1") == "Admin" or session.get("role2") == "Admin"
+    current_user = session.get("user1", "")
+    
+    if username != current_user and not is_admin:
+        return "Permission denied. Only Admin can change other users' passwords."
+    
+    if username == current_user or not is_admin:
+        if _hash(old_pw, rec["salt"]) != rec["hash"]:
+            return "Current password incorrect."
+    
+    if len(new_pw) < 6:
+        return "New password must be at least 6 characters."
+    
+    salt = secrets.token_hex(16)
+    rec["salt"] = salt
+    rec["hash"] = _hash(new_pw, salt)
+    _save_users(u)
+    _log("USER_MGMT", f"Password changed for user: '{username}'", f"Changed by: {current_user}")
+    return ""
+
+def delete_user(username):
+    """Delete a user - Admin only"""
+    u = _load_users()
+    if username not in u: return "User not found."
+    # Prevent deleting the last Admin
+    admins = [k for k,v in u.items() if v.get("role") == "Admin" and v.get("active", True)]
+    if len(admins) == 1 and username in admins:
+        return "Cannot delete the last Admin user."
+    del u[username]
+    _save_users(u)
+    _log("USER_MGMT", f"User deleted: '{username}'", f"Deleted by: {ActivityLogger._session.get('user1','')}")
+    return ""
+
+def verify_user(username, password):
+    u = _load_users()
+    rec = u.get(username)
+    if not rec: return None, "Invalid username or password."
+    if not rec.get("active", True): return None, "Account is disabled. Contact Admin."
+    if _hash(password, rec["salt"]) != rec["hash"]: return None, "Invalid username or password."
+    return rec["role"], ""
+
+def list_users():
+    return [{"username":k, **v} for k, v in _load_users().items()]
+
+def seed_defaults():
+    if not os.path.exists(USERS_FILE):
+        add_user("generator1", "Gen@1234", "Remake Generator")
+        add_user("ipa1", "IPA@1234", "IPA Person")
+        add_user("admin", "Admin@123", "Admin")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ICCID PARSING  — stores full original row for each record
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract_iccid_from_row(row, iccid_pos):
+    if not row: return ""
+    combined = "".join(str(c).strip() for c in row if str(c).strip())
+    digits   = "".join(c for c in combined if c.isdigit())
+    if not digits: return ""
+    idx = digits.find("89")
+    return digits[idx:] if idx != -1 else digits
+
+def normalise_iccid(raw):
+    if not raw: return "0"*ICCID_LEN
+    digits = "".join(c for c in str(raw) if c.isdigit())
+    idx    = digits.find("89")
+    chunk  = digits[idx:idx+ICCID_LEN] if idx >= 0 else digits[:ICCID_LEN]
+    return chunk.ljust(ICCID_LEN,"0")[:ICCID_LEN]
+
+def parse_input_file(filepath, iccid_pos):
+    """
+    Returns list of record dicts.
+    Each record:
+      id       — str, unique row number from input file
+      iccid    — str, 20-digit normalised ICCID
+      status   — str, PENDING or MATCH
+      raw_row  — list, original CSV columns (used for IN file / Remove CSV output)
+      checked  — bool, True = selected for remake
+    """
+    records = []
+    try:
+        with open(filepath, newline="", encoding="utf-8-sig") as fh:
+            for i, row in enumerate(csv.reader(fh), 1):
+                if not row or all(c.strip()=="" for c in row): continue
+                iccid = normalise_iccid(extract_iccid_from_row(row, iccid_pos))
+                if iccid and iccid != "0"*ICCID_LEN:
+                    records.append({
+                        "id":      str(i),
+                        "iccid":   iccid,
+                        "status":  "PENDING",
+                        "raw_row": list(row),
+                        "checked": False,
+                    })
+    except Exception as e:
+        _log("ERROR", "Failed to parse input file", f"{filepath} — {e}")
+        messagebox.showerror("Parse Error", str(e))
+    return records
+
+def parse_in_file(filepath):
+    iccids = set()
+    try:
+        with open(filepath, newline="", encoding="utf-8-sig") as fh:
+            for line in fh:
+                iccid = normalise_iccid(line.strip())
+                if iccid and iccid != "0"*ICCID_LEN: iccids.add(iccid)
+    except Exception as e:
+        _log("ERROR", "Failed to parse IN file", f"{filepath} — {e}")
+        messagebox.showerror("IN File Error", str(e))
+    return iccids
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SMART-CARD  —  Robust ICCID reader
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CLA_ISO = 0x00
+_CLA_GSM = 0xA0
+
+
+def _bcd_to_iccid(data: list) -> str:
+    digits = []
+    for b in data:
+        lo, hi = b & 0x0F, (b >> 4) & 0x0F
+        if lo != 0xF: digits.append(str(lo))
+        if hi != 0xF: digits.append(str(hi))
+    return "".join(digits).ljust(ICCID_LEN, "0")[:ICCID_LEN]
+
+
+def _tx(conn, apdu: list):
+    data, sw1, sw2 = conn.transmit(apdu)
+    if sw1 in (0x9F, 0x61) and sw2 > 0:
+        get_resp = [_CLA_ISO, 0xC0, 0x00, 0x00, sw2]
+        data, sw1, sw2 = conn.transmit(get_resp)
+    return data, sw1, sw2
+
+
+def _select(conn, cla: int, fid: list):
+    _, sw1, sw2 = _tx(conn, [cla, 0xA4, 0x00, 0x00, 0x02] + fid)
+    return sw1, sw2
+
+
+def _read_iccid_bytes(conn):
+    data, sw1, sw2 = _tx(conn, [_CLA_ISO, 0xB0, 0x00, 0x00, 0x0A])
+    if sw1 == 0x67:
+        data, sw1, sw2 = _tx(conn, [_CLA_ISO, 0xB0, 0x00, 0x00, 0x00])
+    return data, sw1, sw2
+
+
+def detect_readers() -> list:
+    if not SMARTCARD_OK: return []
+    try:   return [str(r) for r in sc_readers()]
+    except: return []
+
+
+def read_iccid_from_reader(reader_name: str):
+    if not SMARTCARD_OK:
+        return None, "pyscard not installed.  Run:  pip install pyscard"
+
+    try:
+        all_readers = sc_readers()
+    except Exception as e:
+        return None, f"Cannot list readers: {e}"
+
+    found = [r for r in all_readers if str(r) == reader_name]
+    if not found:
+        return None, f"Reader not found: {reader_name}"
+
+    conn = found[0].createConnection()
+
+    connected = False
+    try:
+        from smartcard.CardConnection import CardConnection as CC
+        for proto in (CC.T1_protocol, CC.T0_protocol):
+            try:
+                conn.connect(proto); connected = True; break
+            except Exception:
+                pass
+    except ImportError:
+        pass
+    if not connected:
+        try:
+            conn.connect(); connected = True
+        except Exception as e:
+            return None, f"Cannot connect to card: {e}"
+
+    last_sw = "??"
+    try:
+        for cla in (_CLA_ISO, _CLA_GSM):
+            sw1, sw2 = _select(conn, cla, [0x3F, 0x00])
+            sw1, sw2 = _select(conn, cla, [0x2F, 0xE2])
+            last_sw  = f"{sw1:02X}{sw2:02X}"
+            if sw1 not in (0x90, 0x9F, 0x61, 0x62):
+                continue
+            data, sw1, sw2 = _read_iccid_bytes(conn)
+            last_sw = f"{sw1:02X}{sw2:02X}"
+            if sw1 == 0x90 and len(data) >= 10:
+                conn.disconnect()
+                return _bcd_to_iccid(data[:10]), ""
+
+        _, sw1, sw2 = _tx(conn, [_CLA_ISO, 0xA4, 0x08, 0x04, 0x02, 0x2F, 0xE2])
+        last_sw = f"{sw1:02X}{sw2:02X}"
+        if sw1 in (0x90, 0x9F, 0x61):
+            data, sw1, sw2 = _read_iccid_bytes(conn)
+            last_sw = f"{sw1:02X}{sw2:02X}"
+            if sw1 == 0x90 and len(data) >= 10:
+                conn.disconnect()
+                return _bcd_to_iccid(data[:10]), ""
+
+        _, sw1, sw2 = _tx(conn, [_CLA_ISO, 0xA4, 0x02, 0x0C, 0x02, 0x2F, 0xE2])
+        last_sw = f"{sw1:02X}{sw2:02X}"
+        if sw1 in (0x90, 0x9F, 0x61):
+            data, sw1, sw2 = _read_iccid_bytes(conn)
+            last_sw = f"{sw1:02X}{sw2:02X}"
+            if sw1 == 0x90 and len(data) >= 10:
+                conn.disconnect()
+                return _bcd_to_iccid(data[:10]), ""
+
+        conn.disconnect()
+        return None, (
+            f"Could not read ICCID from card.\n\n"
+            f"Tried ISO (00) and GSM (A0) class APDUs,\n"
+            f"MF+EF_ICCID path, absolute path, and short EF select.\n\n"
+            f"Last SW response: {last_sw}\n\n"
+            f"Check that a valid SIM card is inserted."
+        )
+
+    except NoCardException:
+        return None, "No card detected in reader.\nInsert the SIM card and try again."
+    except CardConnectionException as e:
+        return None, f"Card connection lost: {e}"
+    except Exception as e:
+        return None, f"Unexpected error reading card: {e}"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ACTIVITY LOG VIEWER WINDOW (READ-ONLY — NO EDIT)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ActivityLogViewer(tk.Toplevel):
+    """
+    Full-featured activity log viewer window — READ-ONLY.
+    - Live updates as new entries are added
+    - Filter by category, user, free-text search
+    - Statistics panel
+    - Export to CSV (export only, not edit)
+    - NO edit/delete/modify capability
+    """
+
+    # Colours for category badges
+    CAT_BG = {
+        "LOGIN":    ("#1d4ed8","#eff6ff"),
+        "LOGOUT":   ("#6b7280","#f9fafb"),
+        "FILE":     ("#7c3aed","#f5f3ff"),
+        "CARD":     ("#d97706","#fffbeb"),
+        "SELECT":   ("#0891b2","#ecfeff"),
+        "GENERATE": ("#16a34a","#f0fdf4"),
+        "SEARCH":   ("#2563eb","#eff6ff"),
+        "USER_MGMT":("#dc2626","#fef2f2"),
+        "ERROR":    ("#dc2626","#fef2f2"),
+        "INFO":     ("#374151","#f9fafb"),
+        "SYSTEM":   ("#6b7280","#f3f4f6"),
+    }
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Activity Log Viewer (READ-ONLY)")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        set_window_icon(self)
+        self._filter_cat  = tk.StringVar(value="ALL")
+        self._filter_user = tk.StringVar(value="ALL")
+        self._search_var  = tk.StringVar()
+        self._auto_scroll = tk.BooleanVar(value=True)
+        self._build()
+        self._populate()
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = 1100, 680
+        self.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+        self.minsize(800, 500)
+        # Register live update listener
+        ActivityLogger.add_listener(self._on_new_entry)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        ActivityLogger.remove_listener(self._on_new_entry)
+        self.destroy()
+
+    def _on_new_entry(self, entry):
+        """Called by logger on every new log entry — refresh display."""
+        try:
+            self.after(0, self._populate)
+        except Exception:
+            pass
+
+    def _build(self):
+        # ── Header ──
+        hdr = tk.Frame(self, bg="#1e3a5f", padx=12, pady=10)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="  📋  Activity Log Viewer (READ-ONLY)",
+                 font=("Segoe UI", 13, "bold"), bg="#1e3a5f", fg="white").pack(side="left")
+        tk.Label(hdr, text="  Real-time user activity and system event log — View Only",
+                 font=("Segoe UI", 9), bg="#1e3a5f", fg="#93c5fd").pack(side="left")
+
+        # ── Stats bar ──
+        self._stats_frame = tk.Frame(self, bg="#0f172a", padx=10, pady=6)
+        self._stats_frame.pack(fill="x")
+        self._stat_labels = {}
+        for cat in list(LOG_CAT.keys()) + ["TOTAL"]:
+            col = LOG_CAT.get(cat, "#6b7280")
+            fr = tk.Frame(self._stats_frame, bg="#1e293b", padx=6, pady=2)
+            fr.pack(side="left", padx=3)
+            tk.Label(fr, text=cat, font=("Segoe UI", 7, "bold"),
+                     bg="#1e293b", fg=col).pack()
+            lbl = tk.Label(fr, text="0", font=("Segoe UI", 11, "bold"),
+                           bg="#1e293b", fg="white")
+            lbl.pack()
+            self._stat_labels[cat] = lbl
+
+        # ── Filter bar ──
+        fb = tk.Frame(self, bg="#e2e8f0", padx=10, pady=7)
+        fb.pack(fill="x")
+
+        tk.Label(fb, text="Category:", font=FONT_B, bg="#e2e8f0").pack(side="left")
+        cats = ["ALL"] + list(LOG_CAT.keys())
+        cat_cb = ttk.Combobox(fb, textvariable=self._filter_cat,
+                              values=cats, width=14, state="readonly")
+        cat_cb.pack(side="left", padx=(4, 16))
+        cat_cb.bind("<<ComboboxSelected>>", lambda e: self._populate())
+
+        tk.Label(fb, text="User:", font=FONT_B, bg="#e2e8f0").pack(side="left")
+        self._user_cb = ttk.Combobox(fb, textvariable=self._filter_user,
+                                     width=18, state="readonly")
+        self._user_cb.pack(side="left", padx=(4, 16))
+        self._user_cb.bind("<<ComboboxSelected>>", lambda e: self._populate())
+
+        tk.Label(fb, text="Search:", font=FONT_B, bg="#e2e8f0").pack(side="left")
+        se = tk.Entry(fb, textvariable=self._search_var, width=28, font=("Courier New", 9))
+        se.pack(side="left", padx=4)
+        se.bind("<Return>", lambda e: self._populate())
+        tk.Button(fb, text="Go", command=self._populate,
+                  font=FONT, relief="flat", bg=ACCENT, fg="white",
+                  padx=6, pady=1, cursor="hand2").pack(side="left", padx=2)
+        tk.Button(fb, text="Clear", command=self._clear_filter,
+                  font=FONT, relief="flat", bg="#6b7280", fg="white",
+                  padx=6, pady=1, cursor="hand2").pack(side="left", padx=2)
+
+        tk.Checkbutton(fb, text="Auto-scroll", variable=self._auto_scroll,
+                       bg="#e2e8f0", font=FONT).pack(side="left", padx=12)
+
+        tk.Button(fb, text="  Export CSV  ", command=self._export_csv,
+                  font=FONT_B, bg="#7c3aed", fg="white", activebackground="#6d28d9",
+                  relief="flat", padx=8, pady=2, cursor="hand2"
+                  ).pack(side="right", padx=6)
+        tk.Button(fb, text="  Refresh  ", command=self._populate,
+                  font=FONT_B, bg="#0891b2", fg="white", activebackground="#0e7490",
+                  relief="flat", padx=8, pady=2, cursor="hand2"
+                  ).pack(side="right", padx=6)
+
+        # ── Log table ──
+        table_frame = tk.Frame(self, bg=BG)
+        table_frame.pack(fill="both", expand=True, padx=8, pady=(6, 4))
+
+        style = ttk.Style()
+        style.configure("Log.Treeview",
+                         rowheight=22, font=("Segoe UI", 9),
+                         background="white", fieldbackground="white")
+        style.configure("Log.Treeview.Heading",
+                         font=("Segoe UI", 9, "bold"))
+
+        cols = ("ts", "cat", "user", "role", "detail", "extra")
+        self._tv = ttk.Treeview(table_frame, columns=cols, show="headings",
+                                 selectmode="browse", style="Log.Treeview")
+        col_cfg = [
+            ("ts",     "Timestamp",      155, "center"),
+            ("cat",    "Category",        90, "center"),
+            ("user",   "User",            110, "center"),
+            ("role",   "Role",             90, "center"),
+            ("detail", "Detail",          380, "w"),
+            ("extra",  "Extra Info",      220, "w"),
+        ]
+        for cid, label, w, anchor in col_cfg:
+            self._tv.heading(cid, text=label, anchor=anchor,
+                             command=lambda c=cid: self._sort(c))
+            self._tv.column(cid, width=w, anchor=anchor, minwidth=50)
+
+        # Define row tags for each category colour
+        for cat, (fg, bg) in self.CAT_BG.items():
+            self._tv.tag_configure(cat, background=bg, foreground="#1e293b")
+            self._tv.tag_configure(cat+"_alt", background=self._darken(bg), foreground="#1e293b")
+
+        ysb = ttk.Scrollbar(table_frame, orient="vertical",   command=self._tv.yview)
+        xsb = ttk.Scrollbar(table_frame, orient="horizontal", command=self._tv.xview)
+        self._tv.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self._tv.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+
+        self._tv.bind("<Double-1>", self._detail_popup)
+
+        # ── Status bar with READ-ONLY notice ──
+        sb = tk.Frame(self, bg="#cbd5e1", padx=10, pady=4)
+        sb.pack(fill="x")
+        self._count_lbl = tk.Label(sb, text="", font=("Segoe UI", 8),
+                                   bg="#cbd5e1", fg="#374151")
+        self._count_lbl.pack(side="left")
+        tk.Label(sb, text="🔒 READ-ONLY — Double-click a row for full details",
+                 font=("Segoe UI", 8, "bold"), bg="#cbd5e1", fg="#dc2626"
+                 ).pack(side="right")
+
+        self._sort_col = "ts"
+        self._sort_asc = False
+
+    @staticmethod
+    def _darken(hex_color, factor=0.93):
+        """Slightly darken a hex colour for alternating rows."""
+        try:
+            hex_color = hex_color.lstrip("#")
+            r,g,b = int(hex_color[0:2],16), int(hex_color[2:4],16), int(hex_color[4:6],16)
+            r,g,b = int(r*factor), int(g*factor), int(b*factor)
+            return f"#{r:02x}{g:02x}{b:02x}"
+        except Exception:
+            return hex_color
+
+    def _populate(self, _=None):
+        """Reload and display filtered log entries."""
+        entries = ActivityLogger.get_all(
+            filter_cat  = self._filter_cat.get(),
+            filter_user = self._filter_user.get(),
+            search      = self._search_var.get().strip()
+        )
+
+        # Update user combobox choices
+        all_users = sorted({e["user"] for e in ActivityLogger._entries})
+        self._user_cb["values"] = ["ALL"] + all_users
+
+        # Update stat counters
+        stats = ActivityLogger.stats()
+        total = sum(stats.values())
+        for cat, lbl in self._stat_labels.items():
+            if cat == "TOTAL":
+                lbl.config(text=str(total))
+            else:
+                lbl.config(text=str(stats.get(cat, 0)))
+
+        # Rebuild tree
+        self._tv.delete(*self._tv.get_children())
+        for i, e in enumerate(entries):
+            cat = e["cat"]
+            tag = cat if i % 2 == 0 else cat + "_alt"
+            self._tv.insert("", "end", iid=str(id(e)),
+                            values=(e["ts"], e["cat"], e["user"],
+                                    e["role"], e["detail"], e["extra"]),
+                            tags=(tag,))
+
+        self._count_lbl.config(text=f"Showing {len(entries)} entries  "
+                                    f"(total in session: {len(ActivityLogger._entries)})")
+
+        # Auto-scroll to top (newest first)
+        if self._auto_scroll.get():
+            children = self._tv.get_children()
+            if children:
+                self._tv.see(children[0])
+
+    def _sort(self, col):
+        if self._sort_col == col:
+            self._sort_asc = not self._sort_asc
+        else:
+            self._sort_col = col
+            self._sort_asc = True
+        self._populate()
+
+    def _clear_filter(self):
+        self._filter_cat.set("ALL")
+        self._filter_user.set("ALL")
+        self._search_var.set("")
+        self._populate()
+
+    def _detail_popup(self, event):
+        """Show full detail of double-clicked entry (READ-ONLY display)."""
+        iid = self._tv.focus()
+        if not iid: return
+        vals = self._tv.item(iid)["values"]
+        if not vals: return
+        ts, cat, user, role, detail, extra = vals
+        win = tk.Toplevel(self)
+        win.title(f"Log Detail — {ts} (READ-ONLY)")
+        win.configure(bg=BG)
+        win.resizable(True, True)
+        set_window_icon(win)
+        fg = LOG_CAT.get(cat, "#374151")
+        tk.Frame(win, bg=fg, height=5).pack(fill="x")
+        fr = tk.Frame(win, bg=BG, padx=20, pady=16); fr.pack(fill="both", expand=True)
+        
+        # READ-ONLY notice
+        ro_notice = tk.Label(fr, text="🔒 This log entry is READ-ONLY and cannot be modified.",
+                             font=("Segoe UI", 8, "bold"), bg="#fef3c7", fg="#92400e",
+                             relief="solid", bd=1, padx=6, pady=2)
+        ro_notice.pack(fill="x", pady=(0, 12))
+        
+        for label, value in [
+            ("Timestamp",  ts),
+            ("Category",   cat),
+            ("User",       user),
+            ("Role",       role),
+            ("Detail",     detail),
+            ("Extra Info", extra),
+        ]:
+            row = tk.Frame(fr, bg=BG); row.pack(fill="x", pady=3)
+            tk.Label(row, text=f"{label}:", font=FONT_B, bg=BG, width=14, anchor="w"
+                     ).pack(side="left")
+            tk.Label(row, text=value, font=("Courier New",9), bg="white",
+                     relief="solid", bd=1, padx=8, pady=3, anchor="w",
+                     wraplength=600, justify="left"
+                     ).pack(side="left", fill="x", expand=True)
+        tk.Button(win, text="  Close  ", command=win.destroy,
+                  bg="#6b7280", fg="white", font=FONT_B, relief="flat", pady=4,
+                  cursor="hand2").pack(pady=(4,16))
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w, h = 720, 380
+        win.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+
+    def _export_csv(self):
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export Activity Log (Export Only)",
+            defaultextension=".csv",
+            initialfile=f"activity_log_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            filetypes=[("CSV","*.csv"),("All","*.*")])
+        if not path: return
+        err = ActivityLogger.export_to_csv(path)
+        if err:
+            messagebox.showerror("Export Error", err, parent=self)
+        else:
+            _log("FILE", "Activity log exported to CSV", path)
+            messagebox.showinfo("Exported",
+                f"Log exported successfully.\n\n{path}\n\n"
+                f"{len(ActivityLogger._entries)} entries written.\n\n"
+                f"Note: This is an export copy. Original log remains unmodified.",
+                parent=self)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CMS HEADER FILL DIALOG
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CMSHeaderDialog(tk.Toplevel):
+    def __init__(self, parent, records_count, mode):
+        super().__init__(parent)
+        self.title("CMS Excel  --  Fill Header Details")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        self.grab_set()
+        set_window_icon(self)
+        self.result = None
+        self._now   = datetime.datetime.now()
+        self._vars  = {}
+        self._first_entry = None
+        self._submit_fn   = None
+        self._build(records_count, mode)
+        self.update_idletasks()
+        sw, sh  = self.winfo_screenwidth(), self.winfo_screenheight()
+        dlg_w   = min(840, sw - 40)
+        dlg_h   = 480
+        x = (sw - dlg_w) // 2
+        y = max(20, (sh - dlg_h) // 2)
+        self.geometry(f"{dlg_w}x{dlg_h}+{x}+{y}")
+        self.minsize(680, 420)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        if self._first_entry:
+            self._first_entry.focus_set()
+        if self._submit_fn:
+            self.bind("<Return>", lambda e: self._submit_fn())
+
+    def _build(self, count, mode):
+        hdr = tk.Frame(self, bg=ACCENT)
+        hdr.pack(side="top", fill="x")
+        tk.Label(hdr,
+                 text="  CMS-PRD-F52  Remake Batch Card  --  Header Details",
+                 font=FONT_TITLE, bg=ACCENT, fg="white").pack(side="left", padx=14, pady=10)
+
+        info = tk.Frame(self, bg="#dbeafe", padx=14, pady=5)
+        info.pack(side="top", fill="x")
+        tk.Label(info,
+                 text=(f"ICCIDs to export: {count}     Mode: {mode}     "
+                       f"Date/Time (auto): {self._now.strftime('%d-%m-%Y  %H:%M:%S')}"),
+                 font=FONT, bg="#dbeafe", fg="#1e3a5f").pack(side="left")
+
+        tk.Frame(self, bg="#cbd5e1", height=2).pack(side="bottom", fill="x")
+        bot = tk.Frame(self, bg="#f8fafc", padx=18, pady=10)
+        bot.pack(side="bottom", fill="x")
+
+        def _submit():
+            missing = []
+            for key, lbl, row, col, auto in CMS_HEADER_FIELDS:
+                if auto: continue
+                val = self._vars.get(key, tk.StringVar()).get().strip()
+                if not val:
+                    missing.append(lbl)
+            # Check emp_id separately
+            emp_val = self._vars.get("emp_id", tk.StringVar()).get().strip()
+            if not emp_val:
+                missing.append("Remake Generated By (EMP ID.)")
+            
+            if missing:
+                messagebox.showwarning(
+                    "Required Fields",
+                    "Please fill all required fields:\n\n  * " +
+                    "\n  * ".join(missing), parent=self)
+                return
+            self.result = {}
+            for key, lbl, row, col, auto in CMS_HEADER_FIELDS:
+                if auto:
+                    self.result[key] = self._now.strftime("%d-%m-%Y %H:%M:%S")
+                else:
+                    self.result[key] = self._vars[key].get().strip()
+            self.result["emp_id"] = self._vars["emp_id"].get().strip()
+            self.destroy()
+
+        self._submit_fn = _submit
+
+        tk.Button(bot, text="  Generate Excel  ", command=_submit,
+                  bg="#16a34a", fg="white", activebackground="#15803d",
+                  activeforeground="white", font=("Segoe UI",10,"bold"),
+                  relief="flat", cursor="hand2", padx=24, pady=9
+                  ).pack(side="left", padx=(0, 14))
+
+        tk.Button(bot, text="  Cancel  ", command=self._cancel,
+                  bg="#6b7280", fg="white", activebackground="#4b5563",
+                  activeforeground="white", font=("Segoe UI",10,"bold"),
+                  relief="flat", cursor="hand2", padx=14, pady=9
+                  ).pack(side="left")
+
+        tk.Label(bot, text="   Press Enter or click Generate Excel to proceed.",
+                 font=("Segoe UI",8,"italic"), bg="#f8fafc", fg="#64748b"
+                 ).pack(side="left", padx=10)
+
+        form = tk.Frame(self, bg=BG, padx=20, pady=12)
+        form.pack(side="top", fill="both", expand=True)
+
+        ecfg = dict(font=("Courier New",9), relief="solid", bd=1, bg="white")
+
+        def _field(parent_frame, key, label, width=20):
+            col = tk.Frame(parent_frame, bg=BG)
+            col.pack(side="left", padx=(0,16), fill="x", expand=True)
+            tk.Label(col, text=label, font=FONT_B, bg=BG,
+                     fg="#1e3a5f", anchor="w").pack(anchor="w", pady=(0,2))
+            var = tk.StringVar()
+            self._vars[key] = var
+            e = tk.Entry(col, textvariable=var, width=width, **ecfg)
+            e.pack(fill="x", ipady=3)
+            e.bind("<Return>", lambda ev: _submit())
+            if self._first_entry is None:
+                self._first_entry = e
+            return e
+
+        r1 = tk.Frame(form, bg=BG); r1.pack(fill="x", pady=4)
+        _field(r1, "sof_no",        "SOF No. *",              16)
+        _field(r1, "customer_name", "Customer Name *",        24)
+        _field(r1, "perso_batch",   "Perso Batch Name/No. *", 26)
+
+        r2 = tk.Frame(form, bg=BG); r2.pack(fill="x", pady=4)
+        _field(r2, "product_name",  "Product Name *",         30)
+        _field(r2, "circle",        "Circle *",               16)
+        _field(r2, "shift",         "Shift *",                12)
+
+        r3 = tk.Frame(form, bg=BG); r3.pack(fill="x", pady=4)
+        _field(r3, "batch_qty",     "Batch Quantity *",       14)
+        _field(r3, "machine_name",  "Machine Name *",         26)
+        _field(r3, "polf_no",       "POLF No. *",             16)
+
+        r4 = tk.Frame(form, bg="#eff6ff", padx=10, pady=6, relief="solid", bd=1)
+        r4.pack(fill="x", pady=(6, 2))
+        emp_lbl_frame = tk.Frame(r4, bg="#eff6ff"); emp_lbl_frame.pack(fill="x")
+        tk.Label(emp_lbl_frame,
+                 text="Remake Generated By (EMP ID.) *",
+                 font=("Segoe UI", 10, "bold"), bg="#eff6ff", fg="#1e3a5f"
+                 ).pack(side="left")
+        tk.Label(emp_lbl_frame,
+                 text="  (written in 'Remake Generated By' column for each ICCID row)",
+                 font=("Segoe UI", 8, "italic"), bg="#eff6ff", fg="#6b7280"
+                 ).pack(side="left")
+        emp_var = tk.StringVar()
+        self._vars["emp_id"] = emp_var
+        emp_e = tk.Entry(r4, textvariable=emp_var,
+                         width=40, font=("Courier New", 10),
+                         relief="solid", bd=1, bg="white")
+        emp_e.pack(fill="x", ipady=4, pady=(4, 0))
+        emp_e.bind("<Return>", lambda ev: _submit())
+
+        dt = tk.Frame(form, bg="#f0fdf4", padx=12, pady=8, relief="solid", bd=1)
+        dt.pack(fill="x", pady=(10,4))
+        tk.Label(dt, text="Date & Time  (auto -- captured at moment of generation):",
+                 font=FONT_B, bg="#f0fdf4", fg="#166534").pack(side="left")
+        tk.Label(dt, text=self._now.strftime("   %d-%m-%Y     %H:%M:%S   "),
+                 font=("Courier New",12,"bold"), bg="#dcfce7", fg="#166534",
+                 relief="solid", bd=1, padx=8, pady=4).pack(side="left", padx=14)
+
+        tk.Label(form, text="  * All fields are required",
+                 font=("Segoe UI",8,"italic"), bg=BG, fg="#6b7280"
+                 ).pack(anchor="w", pady=(4,0))
+
+    def _cancel(self):
+        _log("INFO", "CMS header dialog cancelled by user")
+        self.result = None; self.destroy()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CMS EXCEL BUILDER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _insert_logo_excel(ws):
+    try:
+        from openpyxl.drawing.image import Image as XLImage
+        import io
+        logo_path = None
+        if os.path.exists(LOGO_PNG):   logo_path = LOGO_PNG
+        elif os.path.exists(LOGO_GIF): logo_path = LOGO_GIF
+        if not logo_path: return
+        TARGET_W, TARGET_H = 200, 70
+        if PIL_OK:
+            pil = Image.open(logo_path).convert("RGBA")
+            pil.thumbnail((TARGET_W, TARGET_H), Image.LANCZOS)
+            buf = io.BytesIO(); pil.save(buf, format="PNG"); buf.seek(0)
+            xl_img = XLImage(buf)
+            xl_img.height = pil.height; xl_img.width = pil.width
+        else:
+            if not logo_path.lower().endswith(".png"): return
+            xl_img = XLImage(logo_path)
+            xl_img.height = TARGET_H;  xl_img.width = TARGET_W
+        xl_img.anchor = "A1"
+        ws.add_image(xl_img)
+    except Exception:
+        pass
+
+
+def _wc(ws, row, col, value, font=None, alignment=None):
+    c = ws.cell(row=row, column=col)
+    c.value = value
+    if font:      c.font      = font
+    if alignment: c.alignment = alignment
+    return c
+
+
+def build_cms_excel(records, session, mode, header, save_path):
+    if not os.path.isfile(MASTER_EXCEL_PATH):
+        return (f"Master template not found:\n{MASTER_EXCEL_PATH}\n\n"
+                "Place CMS-PRD-F52_Remake_Batch_Card.xlsx on D:\\ drive.")
+    try:
+        wb = load_workbook(MASTER_EXCEL_PATH)
+    except Exception as e:
+        return f"Cannot open master template:\n{e}"
+
+    ws  = wb["Rmk"]
+    now = datetime.datetime.now()
+    ar9  = Font(name="Arial",       size=13)
+    ar9b = Font(name="Arial",       size=13, bold=True)
+    mono = Font(name="Courier New", size=13)
+    ctr  = Alignment(horizontal="center", vertical="center")
+    lft  = Alignment(horizontal="left",   vertical="center")
+    wctr = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    _insert_logo_excel(ws)
+
+    for key, lbl, row, col, auto in CMS_HEADER_FIELDS:
+        _wc(ws, row, col, header.get(key, ""), font=ar9, alignment=lft)
+
+    p1_rows   = list(range(CMS_P1_START, CMS_P1_END + 1))
+    p2_rows   = list(range(CMS_P2_START, CMS_P2_END + 1))
+    slot_rows = p1_rows + p2_rows
+
+    emp_id = header.get("emp_id", session["user1"]) or session["user1"]
+    for i, rec in enumerate(records):
+        if i >= len(slot_rows): break
+        row = slot_rows[i]
+        _wc(ws, row, CMS_COL_SRNO,  i + 1,    font=ar9b, alignment=ctr)
+        _wc(ws, row, CMS_COL_ICCID, rec["iccid"], font=mono, alignment=lft)
+        _wc(ws, row, CMS_COL_GENBY, emp_id,   font=ar9,  alignment=wctr)
+
+    if "Summary" in wb.sheetnames: del wb["Summary"]
+    ss  = wb.create_sheet("Summary")
+    ts  = now.strftime("%Y-%m-%d %H:%M:%S")
+    tot = len(records); written = min(tot, CMS_MAX)
+    pg1 = min(written, len(p1_rows)); pg2 = max(0, written - len(p1_rows))
+
+    ss["A1"] = "CMS-PRD-F52  Remake Batch Card -- Summary"
+    ss.merge_cells("A1:H1")
+    ss["A1"].font      = Font(name="Arial",bold=True,size=12,color="FFFFFF")
+    ss["A1"].fill      = PatternFill("solid",fgColor="1e3a5f")
+    ss["A1"].alignment = Alignment(horizontal="center",vertical="center")
+    ss.row_dimensions[1].height = 24
+    ss.append([])
+    lf = PatternFill("solid",fgColor="EBF3FB")
+    for param, val in [
+        ("Generated On",         ts),
+        ("Mode",                 mode),
+        ("Remake Generator",     session["user1"]),
+        ("IPA Person",           session["user2"]),
+        ("SOF No.",              header.get("sof_no","")),
+        ("Customer Name",        header.get("customer_name","")),
+        ("Perso Batch Name/No.", header.get("perso_batch","")),
+        ("Product Name",         header.get("product_name","")),
+        ("Circle",               header.get("circle","")),
+        ("Shift",                header.get("shift","")),
+        ("Batch Quantity",       header.get("batch_qty","")),
+        ("Machine Name",         header.get("machine_name","")),
+        ("POLF No.",             header.get("polf_no","")),
+        ("Date & Time",          header.get("date_time","")),
+        ("Total ICCIDs",         tot),
+        ("Written to Excel",     written),
+        ("Page 1 (rows 10-34)",  pg1),
+        ("Page 2 (rows 36-58)",  pg2),
+        ("MATCH",  sum(1 for r in records if r["status"]=="MATCH")),
+        ("PENDING",sum(1 for r in records if r["status"]=="PENDING")),
+        ("Template",             MASTER_EXCEL_PATH),
+        ("Output File",          save_path),
+    ]:
+        ss.append([param, val]); ri=ss.max_row
+        ss.cell(ri,1).fill=lf
+        ss.cell(ri,1).font=Font(name="Arial",bold=True, size=9)
+        ss.cell(ri,2).font=Font(name="Arial",bold=False,size=9)
+
+    ss.append([]); ss.append([])
+    hf  = PatternFill("solid",fgColor="4472C4")
+    hfn = Font(name="Arial",color="FFFFFF",bold=True,size=9)
+    ha  = Alignment(horizontal="center",vertical="center")
+    ss.append(["Sr.No.","ICCID (20 digits)","Status","Timestamp"])
+    ri=ss.max_row
+    for ci in range(1,5):
+        ss.cell(ri,ci).fill=hf; ss.cell(ri,ci).font=hfn; ss.cell(ri,ci).alignment=ha
+    ef=PatternFill("solid",fgColor="EEF2FF")
+    for idx,rec in enumerate(records,1):
+        ss.append([idx,rec["iccid"],rec["status"],ts]); ri=ss.max_row
+        if idx%2==0:
+            for ci in range(1,5): ss.cell(ri,ci).fill=ef
+        ss.cell(ri,2).font=Font(name="Courier New",size=9)
+    for cl,w in [("A",10),("B",26),("C",12),("D",22)]:
+        ss.column_dimensions[cl].width=w
+    try:
+        # Ensure output directory exists before saving
+        save_dir = os.path.dirname(save_path)
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+        wb.save(save_path)
+    except Exception as e:
+        return f"Cannot save file:\n{e}"
+    return ""
+
+
+def build_cms_excel_multi(records, session, mode, header, base_path):
+    batches = [records[i:i+CMS_MAX] for i in range(0, len(records), CMS_MAX)]
+    saved, errors = [], []
+
+    # Ensure output directory exists
+    base_dir = os.path.dirname(base_path)
+    if base_dir:
+        os.makedirs(base_dir, exist_ok=True)
+
+    for idx, batch in enumerate(batches, 1):
+        if len(batches) == 1:
+            path = base_path
+        else:
+            base, ext = os.path.splitext(base_path)
+            path = f"{base}_part{idx}{ext}"
+        err = build_cms_excel(batch, session, mode, header, path)
+        if err:
+            errors.append(f"Part {idx}: {err}")
+        else:
+            saved.append(path)
+
+    return saved, "\n".join(errors)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# UI HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def styled_btn(parent, text, cmd, bg=ACCENT, fg="white", **kw):
+    return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                     activebackground=bg, activeforeground=fg,
+                     font=FONT_B, relief="flat", cursor="hand2",
+                     padx=10, pady=4, **kw)
+
+def labeled_entry(parent, label, row, show="", width=22):
+    tk.Label(parent, text=label, font=FONT, bg=BG, anchor="w"
+             ).grid(row=row, column=0, sticky="w", padx=(0,8), pady=4)
+    var=tk.StringVar()
+    tk.Entry(parent, textvariable=var, font=FONT, width=width,
+             show=show).grid(row=row, column=1, sticky="ew", pady=4)
+    return var
+
+
+def make_left_tree(parent, height=14):
+    style=ttk.Style()
+    style.configure("LT.Treeview",         rowheight=22, font=("Courier New",9))
+    style.configure("LT.Treeview.Heading", font=("Segoe UI",9,"bold"))
+    tv=ttk.Treeview(parent, columns=("chk","id","iccid","status"),
+                    show="headings", selectmode="extended",
+                    height=height, style="LT.Treeview")
+    tv.heading("chk",    text="☑",      anchor="center")
+    tv.heading("id",     text="ID",     anchor="center")
+    tv.heading("iccid",  text="ICCID",  anchor="w")
+    tv.heading("status", text="STATUS", anchor="center")
+    tv.column("chk",    width=32,  minwidth=32,  anchor="center", stretch=False)
+    tv.column("id",     width=50,  minwidth=40,  anchor="center")
+    tv.column("iccid",  width=200, minwidth=160, anchor="w")
+    tv.column("status", width=80,  minwidth=60,  anchor="center")
+    tv.tag_configure("checked",      background="#dcfce7", foreground="#166534")
+    tv.tag_configure("checked_even", background="#bbf7d0", foreground="#166534")
+    tv.tag_configure("odd",          background="#ffffff")
+    tv.tag_configure("even",         background="#eef2ff")
+    tv.tag_configure("match",        background="#fef9c3", foreground="#92400e")
+    tv.tag_configure("match_chk",    background="#d1fae5", foreground="#065f46")
+    tv.tag_configure("card_hit",     background="#fde68a", foreground="#92400e")
+    return tv
+
+
+def make_right_tree(parent, height=14):
+    style=ttk.Style()
+    style.configure("RT.Treeview",         rowheight=28, font=("Courier New",11,"bold"))
+    style.configure("RT.Treeview.Heading", font=("Segoe UI",10,"bold"))
+    tv=ttk.Treeview(parent, columns=("no","iccid","status"),
+                    show="headings", selectmode="extended",
+                    height=height, style="RT.Treeview")
+    tv.heading("no",     text="No.",    anchor="center")
+    tv.heading("iccid",  text="ICCID",  anchor="w")
+    tv.heading("status", text="STATUS", anchor="center")
+    tv.column("no",     width=44,  minwidth=36,  anchor="center")
+    tv.column("iccid",  width=230, minwidth=180, anchor="w")
+    tv.column("status", width=90,  minwidth=70,  anchor="center")
+    tv.tag_configure("odd",   background="#ffffff")
+    tv.tag_configure("even",  background="#eef2ff")
+    tv.tag_configure("match", background="#dcfce7", foreground="#166534")
+    return tv
+
+
+def fill_left_tree(tv, recs, highlight_ids=None):
+    tv.delete(*tv.get_children())
+    hl = set(highlight_ids) if highlight_ids else set()
+    for i, r in enumerate(recs, 1):
+        chk = "☑" if r.get("checked") else "☐"
+        if r["id"] in hl:
+            tag = "card_hit"
+        elif r.get("checked"):
+            tag = "checked_even" if i%2==0 else "checked"
+            if r["status"]=="MATCH": tag="match_chk"
+        elif r["status"]=="MATCH":
+            tag = "match"
+        else:
+            tag = "even" if i%2==0 else "odd"
+        tv.insert("", "end", iid=r["id"],
+                  values=(chk, r["id"], r["iccid"], r["status"]),
+                  tags=(tag,))
+
+
+def fill_right_tree(tv, recs):
+    tv.delete(*tv.get_children())
+    for i, r in enumerate(recs, 1):
+        tag = "match" if r["status"]=="MATCH" else ("even" if i%2==0 else "odd")
+        tv.insert("", "end", iid=r["id"],
+                  values=(i, r["iccid"], r["status"]),
+                  tags=(tag,))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DUAL-CONTROL LOGIN
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DualLoginDialog(tk.Toplevel):
+    SLOTS = [
+        ("Remake Generator","User 1  --  Remake Generator"),
+        ("IPA Person",      "User 2  --  IPA Person"),
+    ]
+
+    def __init__(self, parent, title="Dual Control"):
+        super().__init__(parent)
+        self.title(title); self.configure(bg=BG)
+        self.resizable(False,False); self.grab_set()
+        self.result=None; self._auth=[None,None]
+        self._failed_attempts = {}   # username -> count for logging
+        set_window_icon(self); self._build()
+        self.protocol("WM_DELETE_WINDOW",self._cancel)
+        self.update_idletasks()
+        sw,sh=self.winfo_screenwidth(),self.winfo_screenheight()
+        w,h=self.winfo_reqwidth(),self.winfo_reqheight()
+        self.geometry(f"+{(sw-w)//2}+{(sh-h)//2}")
+        _log("SYSTEM", "Dual login dialog opened", "", "system")
+
+    def _build(self):
+        hdr=tk.Frame(self,bg=ACCENT); hdr.pack(fill="x")
+        tk.Label(hdr,text="  Dual Control Authentication",
+                 font=FONT_TITLE,bg=ACCENT,fg="white").pack(side="left",padx=18,pady=10)
+        tk.Label(self,
+                 text="Remake Generator and IPA Person must both authenticate.\n"
+                      "The same account cannot be used for both slots.",
+                 font=FONT,bg=BG,fg="#555",justify="center").pack(pady=(10,6))
+        cards=tk.Frame(self,bg=BG); cards.pack(padx=20,pady=4)
+        for slot,(req_role,label) in enumerate(self.SLOTS):
+            self._make_card(cards,slot,label,req_role).grid(
+                row=0,column=slot,padx=12,pady=4,sticky="n")
+        self._status=tk.Label(self,text="",font=FONT,bg=BG,fg="#dc2626")
+        self._status.pack(pady=4)
+        br=tk.Frame(self,bg=BG); br.pack(pady=(0,16))
+        self._ok=styled_btn(br,"  Confirm Access  ",self._confirm,
+                            bg="#16a34a",state="disabled",width=20)
+        self._ok.pack(side="left",padx=8)
+        styled_btn(br,"  Cancel  ",self._cancel,bg="#6b7280",width=10).pack(side="left",padx=8)
+
+    def _make_card(self,parent,slot,label,req_role):
+        color=ROLE_COLORS.get(req_role,ACCENT)
+        card=tk.Frame(parent,bg="white",bd=1,relief="solid",padx=16,pady=14)
+        tk.Frame(card,bg=color,height=4).grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,8))
+        tk.Label(card,text=label,font=FONT_B,bg="white",fg=color,
+                 wraplength=230).grid(row=1,column=0,columnspan=2,sticky="w",pady=(0,8))
+        uvar=tk.StringVar()
+        tk.Label(card,text="Username:",font=FONT,bg="white",anchor="w"
+                 ).grid(row=2,column=0,sticky="w",pady=3)
+        u_e=tk.Entry(card,textvariable=uvar,font=FONT,width=20)
+        u_e.grid(row=2,column=1,sticky="ew",pady=3)
+        pvar=tk.StringVar()
+        tk.Label(card,text="Password:",font=FONT,bg="white",anchor="w"
+                 ).grid(row=3,column=0,sticky="w",pady=3)
+        p_e=tk.Entry(card,textvariable=pvar,font=FONT,width=20,show="*")
+        p_e.grid(row=3,column=1,sticky="ew",pady=3)
+        bvar=tk.StringVar(value="")
+        badge=tk.Label(card,textvariable=bvar,font=FONT_B,bg="white",pady=3,width=26)
+        badge.grid(row=4,column=0,columnspan=2,pady=(8,0))
+        btn=tk.Button(card,text=f"Authenticate  User {slot+1}",
+                      bg=color,fg="white",activebackground=color,
+                      font=FONT_B,relief="flat",cursor="hand2",padx=8,pady=4,
+                      command=lambda:self._do_auth(slot,uvar,pvar,bvar,badge,u_e,p_e,btn,req_role))
+        btn.grid(row=5,column=0,columnspan=2,sticky="ew",pady=(10,0))
+        for e in (u_e,p_e): e.bind("<Return>",lambda ev:btn.invoke())
+        card.grid_columnconfigure(1,weight=1)
+        if slot==0: u_e.focus_set()
+        return card
+
+    def _do_auth(self,slot,uvar,pvar,bvar,badge,u_e,p_e,btn,req_role):
+        username=uvar.get().strip(); password=pvar.get()
+        if not username or not password:
+            self._set_st(f"Enter username and password for User {slot+1}."); return
+        role,err=verify_user(username,password)
+        if err:
+            # Log failed login attempt
+            attempts = self._failed_attempts.get(username, 0) + 1
+            self._failed_attempts[username] = attempts
+            _log("LOGIN", f"FAILED login attempt for '{username}' (slot {slot+1})",
+                 f"Reason: {err}  |  Attempt #{attempts}", "system")
+            self._set_st(f"User {slot+1}: {err}"); return
+        if role!=req_role and role!="Admin":
+            _log("LOGIN", f"Wrong role for '{username}' in slot {slot+1}",
+                 f"Expected: {req_role}  Got: {role}", "system")
+            self._set_st(f"User {slot+1} must be a '{req_role}' account."); return
+        other=self._auth[1-slot]
+        if other and other[0]==username:
+            _log("LOGIN", f"Duplicate account attempt: '{username}' tried both slots", "", "system")
+            self._set_st("Both slots must use different accounts."); return
+        self._auth[slot]=(username,role)
+        color=ROLE_COLORS.get(role,"#555")
+        bvar.set(f"  {username}  [{role}]"); badge.configure(bg=color,fg="white")
+        u_e.configure(state="disabled"); p_e.configure(state="disabled")
+        btn.configure(state="disabled",text="Authenticated",bg="#16a34a")
+        self._set_st("","#16a34a")
+        _log("LOGIN", f"Slot {slot+1} authenticated: '{username}' [{role}]", "", username)
+        if all(self._auth):
+            self._ok.configure(state="normal")
+            self._set_st("Both authenticated -- click Confirm Access.","#16a34a")
+
+    def _confirm(self):
+        if not all(self._auth): return
+        self.result={"user1":self._auth[0][0],"role1":self._auth[0][1],
+                     "user2":self._auth[1][0],"role2":self._auth[1][1]}
+        _log("LOGIN",
+             f"Session started — User1: {self._auth[0][0]} [{self._auth[0][1]}]  "
+             f"User2: {self._auth[1][0]} [{self._auth[1][1]}]",
+             f"Timestamp: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+             self._auth[0][0])
+        self.destroy()
+
+    def _cancel(self):
+        _log("LOGIN", "Dual login cancelled — application not started", "", "system")
+        self.result=None; self.destroy()
+
+    def _set_st(self,msg,color="#dc2626"): self._status.configure(text=msg,fg=color)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COMPLETE USER MANAGEMENT WITH EDIT CAPABILITY FOR ADMIN
+# ─────────────────────────────────────────────────────────────────────────────
+
+class UserManagerDialog(tk.Toplevel):
+    """Complete User Management Dialog — Admin only"""
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.title("User Management — Create, Edit, Delete Users")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        self.minsize(700, 550)
+        self.grab_set()
+        set_window_icon(self)
+        self._selected_user = None
+        self._build()
+        self._refresh()
+        _log("USER_MGMT", "User Management dialog opened")
+
+    def _build(self):
+        # Header
+        hdr = tk.Frame(self, bg=ACCENT)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="  👥 User Management", font=FONT_TITLE,
+                 bg=ACCENT, fg="white").pack(side="left", padx=14, pady=8)
+        tk.Label(hdr, text="  Create, modify, delete users — Admin only",
+                 font=("Segoe UI", 9), bg=ACCENT, fg="#93c5fd").pack(side="left")
+
+        # Main content
+        main = tk.Frame(self, bg=BG, padx=12, pady=10)
+        main.pack(fill="both", expand=True)
+
+        # User list frame
+        list_frame = tk.LabelFrame(main, text="  User List  ", font=FONT_B, bg=BG, padx=8, pady=8)
+        list_frame.pack(side="left", fill="both", expand=True, padx=(0, 10))
+
+        self._tv = ttk.Treeview(list_frame, columns=("username", "role", "active"), 
+                                 show="headings", height=12)
+        for c, w in [("username", 180), ("role", 150), ("active", 80)]:
+            self._tv.heading(c, text=c.capitalize())
+            self._tv.column(c, width=w, anchor="center")
+        self._tv.pack(side="left", fill="both", expand=True)
+        
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self._tv.yview)
+        sb.pack(side="left", fill="y")
+        self._tv.configure(yscrollcommand=sb.set)
+        self._tv.bind("<<TreeviewSelect>>", self._on_select)
+
+        # Buttons for user list
+        btn_frame = tk.Frame(list_frame, bg=BG, pady=8)
+        btn_frame.pack(fill="x")
+        tk.Button(btn_frame, text="Delete Selected", command=self._delete_user,
+                  bg="#dc2626", fg="white", font=FONT, relief="flat", padx=10, pady=3,
+                  cursor="hand2").pack(side="left", padx=4)
+        tk.Button(btn_frame, text="Refresh List", command=self._refresh,
+                  bg="#0891b2", fg="white", font=FONT, relief="flat", padx=10, pady=3,
+                  cursor="hand2").pack(side="left", padx=4)
+
+        # Edit/Add form frame
+        form_frame = tk.LabelFrame(main, text="  Add / Edit User  ", font=FONT_B, bg=BG, padx=12, pady=10)
+        form_frame.pack(side="left", fill="both", expand=True)
+
+        # Username
+        tk.Label(form_frame, text="Username:", font=FONT, bg=BG, anchor="w"
+                 ).grid(row=0, column=0, sticky="w", pady=5, padx=(0, 8))
+        self._username_var = tk.StringVar()
+        self._username_entry = tk.Entry(form_frame, textvariable=self._username_var, 
+                                         font=FONT, width=25)
+        self._username_entry.grid(row=0, column=1, sticky="ew", pady=5)
+
+        # Password
+        tk.Label(form_frame, text="Password:", font=FONT, bg=BG, anchor="w"
+                 ).grid(row=1, column=0, sticky="w", pady=5, padx=(0, 8))
+        self._password_var = tk.StringVar()
+        self._password_entry = tk.Entry(form_frame, textvariable=self._password_var, 
+                                         font=FONT, width=25, show="*")
+        self._password_entry.grid(row=1, column=1, sticky="ew", pady=5)
+        tk.Label(form_frame, text="(min 6 chars)", font=("Segoe UI", 7), bg=BG, fg="#6b7280"
+                 ).grid(row=1, column=2, sticky="w", padx=5)
+
+        # Confirm Password
+        tk.Label(form_frame, text="Confirm Password:", font=FONT, bg=BG, anchor="w"
+                 ).grid(row=2, column=0, sticky="w", pady=5, padx=(0, 8))
+        self._confirm_var = tk.StringVar()
+        self._confirm_entry = tk.Entry(form_frame, textvariable=self._confirm_var, 
+                                        font=FONT, width=25, show="*")
+        self._confirm_entry.grid(row=2, column=1, sticky="ew", pady=5)
+
+        # Role
+        tk.Label(form_frame, text="Role:", font=FONT, bg=BG, anchor="w"
+                 ).grid(row=3, column=0, sticky="w", pady=5, padx=(0, 8))
+        self._role_var = tk.StringVar(value="Remake Generator")
+        self._role_combo = ttk.Combobox(form_frame, textvariable=self._role_var, 
+                                         values=ROLES, state="readonly", width=22)
+        self._role_combo.grid(row=3, column=1, sticky="w", pady=5)
+
+        # Active status
+        self._active_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(form_frame, text="Account Active", variable=self._active_var,
+                       bg=BG, font=FONT).grid(row=4, column=1, sticky="w", pady=5)
+
+        # Buttons
+        btn_frame2 = tk.Frame(form_frame, bg=BG, pady=10)
+        btn_frame2.grid(row=5, column=0, columnspan=3, sticky="ew", pady=10)
+        
+        self._add_btn = tk.Button(btn_frame2, text="➕ Add New User", command=self._add_user,
+                                  bg="#16a34a", fg="white", font=FONT_B, relief="flat",
+                                  padx=15, pady=5, cursor="hand2")
+        self._add_btn.pack(side="left", padx=4)
+        
+        self._update_btn = tk.Button(btn_frame2, text="✏️ Update Selected", command=self._update_user,
+                                     bg="#d97706", fg="white", font=FONT_B, relief="flat",
+                                     padx=15, pady=5, cursor="hand2", state="disabled")
+        self._update_btn.pack(side="left", padx=4)
+        
+        self._clear_btn = tk.Button(btn_frame2, text="Clear Form", command=self._clear_form,
+                                    bg="#6b7280", fg="white", font=FONT, relief="flat",
+                                    padx=10, pady=5, cursor="hand2")
+        self._clear_btn.pack(side="left", padx=4)
+
+        # Change Password section
+        pw_frame = tk.LabelFrame(main, text="  Change Password  ", font=FONT_B, bg=BG, padx=12, pady=10)
+        pw_frame.pack(side="bottom", fill="x", pady=(10, 0))
+
+        tk.Label(pw_frame, text="Select User:", font=FONT, bg=BG).grid(row=0, column=0, sticky="w", pady=5)
+        self._pw_user_var = tk.StringVar()
+        self._pw_user_combo = ttk.Combobox(pw_frame, textvariable=self._pw_user_var, 
+                                            width=20, state="readonly")
+        self._pw_user_combo.grid(row=0, column=1, sticky="w", pady=5, padx=5)
+        
+        tk.Label(pw_frame, text="New Password:", font=FONT, bg=BG).grid(row=0, column=2, sticky="w", pady=5, padx=(10, 5))
+        self._new_pw_var = tk.StringVar()
+        tk.Entry(pw_frame, textvariable=self._new_pw_var, font=FONT, width=18, show="*"
+                 ).grid(row=0, column=3, sticky="w", pady=5)
+        
+        tk.Label(pw_frame, text="Confirm:", font=FONT, bg=BG).grid(row=0, column=4, sticky="w", pady=5, padx=(10, 5))
+        self._confirm_pw_var = tk.StringVar()
+        tk.Entry(pw_frame, textvariable=self._confirm_pw_var, font=FONT, width=18, show="*"
+                 ).grid(row=0, column=5, sticky="w", pady=5)
+        
+        tk.Button(pw_frame, text="Change Password", command=self._change_password,
+                  bg="#1d4ed8", fg="white", font=FONT, relief="flat",
+                  padx=10, pady=3, cursor="hand2").grid(row=0, column=6, padx=10)
+
+        # Status label
+        self._status_lbl = tk.Label(self, text="", font=("Segoe UI", 8), bg=BG, fg="#16a34a")
+        self._status_lbl.pack(pady=(0, 8))
+
+        # Close button
+        tk.Button(self, text="  Close  ", command=self.destroy,
+                  bg="#6b7280", fg="white", font=FONT_B, relief="flat",
+                  padx=20, pady=5, cursor="hand2").pack(pady=(0, 10))
+
+        form_frame.columnconfigure(1, weight=1)
+
+    def _refresh(self):
+        """Refresh user list and update comboboxes"""
+        self._tv.delete(*self._tv.get_children())
+        users = list_users()
+        for u in users:
+            status = "Yes" if u.get("active", True) else "No"
+            self._tv.insert("", "end", iid=u["username"],
+                            values=(u["username"], u["role"], status))
+        
+        # Update password change combobox
+        usernames = [u["username"] for u in users]
+        self._pw_user_combo["values"] = usernames
+        
+        self._status_lbl.config(text=f"Total users: {len(users)}")
+
+    def _on_select(self, event):
+        """Handle user selection from list"""
+        sel = self._tv.selection()
+        if sel:
+            self._selected_user = sel[0]
+            values = self._tv.item(sel[0])["values"]
+            if values:
+                self._username_var.set(values[0])
+                self._role_var.set(values[1])
+                self._active_var.set(values[2] == "Yes")
+                self._update_btn.config(state="normal")
+                self._add_btn.config(text="➕ Add as New", bg="#0891b2")
+            else:
+                self._clear_form()
+        else:
+            self._clear_form()
+
+    def _clear_form(self):
+        """Clear the add/edit form"""
+        self._username_var.set("")
+        self._password_var.set("")
+        self._confirm_var.set("")
+        self._role_var.set("Remake Generator")
+        self._active_var.set(True)
+        self._selected_user = None
+        self._update_btn.config(state="disabled")
+        self._add_btn.config(text="➕ Add New User", bg="#16a34a")
+        self._username_entry.config(state="normal")
+
+    def _add_user(self):
+        """Add a new user"""
+        username = self._username_var.get().strip()
+        password = self._password_var.get()
+        confirm = self._confirm_var.get()
+        role = self._role_var.get()
+        
+        if not username:
+            messagebox.showerror("Error", "Username is required.", parent=self)
+            return
+        if not password:
+            messagebox.showerror("Error", "Password is required.", parent=self)
+            return
+        if password != confirm:
+            messagebox.showerror("Error", "Passwords do not match.", parent=self)
+            return
+        if len(password) < 6:
+            messagebox.showerror("Error", "Password must be at least 6 characters.", parent=self)
+            return
+        
+        err = add_user(username, password, role)
+        if err:
+            messagebox.showerror("Error", err, parent=self)
+        else:
+            self._status_lbl.config(text=f"User '{username}' added successfully.", fg="#16a34a")
+            self._clear_form()
+            self._refresh()
+            # Clear password fields
+            self._password_var.set("")
+            self._confirm_var.set("")
+
+    def _update_user(self):
+        """Update selected user's role and status"""
+        if not self._selected_user:
+            messagebox.showwarning("Warning", "No user selected.", parent=self)
+            return
+        
+        new_role = self._role_var.get()
+        active = self._active_var.get()
+        
+        # Prevent removing Admin role from the last Admin
+        if new_role != "Admin":
+            users = list_users()
+            admin_count = sum(1 for u in users if u["role"] == "Admin" and u.get("active", True))
+            if admin_count == 1 and self._selected_user in [u["username"] for u in users if u["role"] == "Admin"]:
+                result = messagebox.askyesno(
+                    "Warning",
+                    f"'{self._selected_user}' is the only Admin user.\n"
+                    "Changing role may lock out Admin access.\n\n"
+                    "Are you sure?",
+                    parent=self)
+                if not result:
+                    return
+        
+        err = update_user(self._selected_user, new_role=new_role, active=active)
+        if err:
+            messagebox.showerror("Error", err, parent=self)
+        else:
+            self._status_lbl.config(text=f"User '{self._selected_user}' updated.", fg="#16a34a")
+            self._refresh()
+            self._on_select(None)  # Clear selection
+
+    def _delete_user(self):
+        """Delete selected user"""
+        sel = self._tv.selection()
+        if not sel:
+            messagebox.showwarning("Warning", "Select a user to delete.", parent=self)
+            return
+        
+        username = sel[0]
+        
+        # Check if it's the last Admin
+        users = list_users()
+        admin_count = sum(1 for u in users if u["role"] == "Admin" and u.get("active", True))
+        if admin_count == 1 and username in [u["username"] for u in users if u["role"] == "Admin"]:
+            messagebox.showerror("Error", "Cannot delete the last Admin user.", parent=self)
+            return
+        
+        if messagebox.askyesno("Confirm Delete", f"Delete user '{username}'?\n\nThis action cannot be undone.",
+                               parent=self):
+            err = delete_user(username)
+            if err:
+                messagebox.showerror("Error", err, parent=self)
+            else:
+                self._status_lbl.config(text=f"User '{username}' deleted.", fg="#16a34a")
+                self._clear_form()
+                self._refresh()
+
+    def _change_password(self):
+        """Change password for selected user"""
+        username = self._pw_user_var.get()
+        new_pw = self._new_pw_var.get()
+        confirm = self._confirm_pw_var.get()
+        
+        if not username:
+            messagebox.showwarning("Warning", "Select a user from the dropdown.", parent=self)
+            return
+        if not new_pw:
+            messagebox.showwarning("Warning", "Enter new password.", parent=self)
+            return
+        if new_pw != confirm:
+            messagebox.showerror("Error", "Passwords do not match.", parent=self)
+            return
+        if len(new_pw) < 6:
+            messagebox.showerror("Error", "Password must be at least 6 characters.", parent=self)
+            return
+        
+        # Admin can change password without old password
+        err = change_password(username, "", new_pw)
+        if err:
+            messagebox.showerror("Error", err, parent=self)
+        else:
+            self._status_lbl.config(text=f"Password changed for '{username}'.", fg="#16a34a")
+            self._new_pw_var.set("")
+            self._confirm_pw_var.set("")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# REMAKE GENERATING WINDOW
+# ─────────────────────────────────────────────────────────────────────────────
+
+class RemakeWindow(tk.Toplevel):
+    def __init__(self, parent, checked_records, all_records, session,
+                 mode="", card_iccid="", input_stem="remake"):
+        super().__init__(parent)
+        self.title("Remake Generating Window")
+        self.configure(bg="#f0f0f0"); self.resizable(True,True); self.grab_set()
+        set_window_icon(self)
+        self._records    = list(checked_records)
+        chk_ids = {r["id"] for r in checked_records}
+        self._remove_recs = [r for r in all_records if r["id"] not in chk_ids]
+        self._session    = session
+        self._mode       = mode
+        self._card_iccid = card_iccid
+        self._input_stem = input_stem or "remake"
+        self._build()
+        self.update_idletasks()
+        sw,sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = max(self.winfo_reqwidth(), 720)
+        h = max(self.winfo_reqheight(), 640)
+        self.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+        _log("INFO", "Remake Generating Window opened",
+             f"Mode: {mode}  |  Selected: {len(self._records)}  |  Remaining: {len(self._remove_recs)}")
+
+    def _build(self):
+        hdr=tk.Frame(self,bg="#1e3a5f",padx=10,pady=8); hdr.pack(fill="x")
+        tk.Label(hdr,text="  Remake Generating Window",
+                 font=("Segoe UI",11,"bold"),bg="#1e3a5f",fg="white").pack(side="left")
+        self._cnt_lbl=tk.Label(hdr,text="",font=FONT,bg="#1e3a5f",fg="#93c5fd")
+        self._cnt_lbl.pack(side="left",padx=12)
+        bf=tk.Frame(hdr,bg="#1e3a5f"); bf.pack(side="right")
+        for user,role in [(self._session["user1"],self._session["role1"]),
+                          (self._session["user2"],self._session["role2"])]:
+            c=ROLE_COLORS.get(role,"#555")
+            tk.Label(bf,text=f" {user} [{role}] ",
+                     font=("Segoe UI",8,"bold"),bg=c,fg="white",
+                     padx=4,pady=1).pack(side="left",padx=2)
+
+        if self._card_iccid:
+            cb=tk.Frame(self,bg="#fef9c3",padx=10,pady=6); cb.pack(fill="x")
+            tk.Label(cb,text=f"  Card ICCID Read:   {self._card_iccid}",
+                     font=("Courier New",11,"bold"),bg="#fef9c3",fg="#92400e"
+                     ).pack(side="left")
+
+        ist=tk.Frame(self,bg="#e8eaf6",padx=10,pady=4); ist.pack(fill="x")
+        self._info_lbl=tk.Label(ist,text="",font=FONT,bg="#e8eaf6",fg="#1e3a5f")
+        self._info_lbl.pack(side="left")
+
+        sf=tk.Frame(self,bg="#f0f0f0"); sf.pack(fill="x",padx=10,pady=(6,0))
+        tk.Label(sf,text="Search:",bg="#f0f0f0",font=FONT).pack(side="left")
+        self._srch=tk.StringVar()
+        tk.Entry(sf,textvariable=self._srch,width=24,
+                 font=("Courier New",9)).pack(side="left",padx=4)
+        tk.Button(sf,text="Filter",font=FONT,command=self._filter).pack(side="left")
+        tk.Button(sf,text="Clear", font=FONT,command=self._clear_filter).pack(side="left",padx=4)
+
+        lf=tk.Frame(self,bg="#f0f0f0"); lf.pack(fill="both",expand=True,padx=10,pady=6)
+        style=ttk.Style()
+        style.configure("RW.Treeview",         rowheight=28,font=("Courier New",11,"bold"))
+        style.configure("RW.Treeview.Heading", font=("Segoe UI",10,"bold"))
+        self._tv=ttk.Treeview(lf,columns=("no","iccid","status"),
+                              show="headings",selectmode="extended",style="RW.Treeview")
+        self._tv.heading("no",    text="No.")
+        self._tv.heading("iccid", text="ICCID  (20 digits)")
+        self._tv.heading("status",text="Status")
+        self._tv.column("no",    width=50,  anchor="center")
+        self._tv.column("iccid", width=270, anchor="w")
+        self._tv.column("status",width=100, anchor="center")
+        self._tv.tag_configure("odd",   background="#ffffff")
+        self._tv.tag_configure("even",  background="#eef2ff")
+        self._tv.tag_configure("match", background="#dcfce7",foreground="#166534")
+        self._tv.pack(side="left",fill="both",expand=True)
+        sb=ttk.Scrollbar(lf,orient="vertical",command=self._tv.yview)
+        sb.pack(side="left",fill="y"); self._tv.configure(yscrollcommand=sb.set)
+        self._populate(self._records)
+
+        self._stlbl=tk.Label(self,text="",font=FONT,bg="#f0f0f0",fg="#16a34a")
+        self._stlbl.pack(pady=2)
+
+        op=tk.Frame(self,bg="#e8eaf6",padx=10,pady=4); op.pack(fill="x")
+        tk.Label(op,text="  OUTPUT:",bg="#e8eaf6",font=FONT_B,fg="#1e3a5f").pack(side="left")
+        tk.Label(op,text=OUTPUT_PATH,bg="#e8eaf6",font=("Courier New",9),
+                 fg="#374151").pack(side="left",padx=6)
+        tp=tk.Frame(self,bg="#fef3c7",padx=10,pady=3); tp.pack(fill="x")
+        tk.Label(tp,text="  CMS TEMPLATE:",bg="#fef3c7",font=FONT_B,fg="#92400e").pack(side="left")
+        tk.Label(tp,text=MASTER_EXCEL_PATH,bg="#fef3c7",font=("Courier New",9),
+                 fg="#374151").pack(side="left",padx=6)
+
+        bot=tk.Frame(self,bg="#f0f0f0"); bot.pack(fill="x",padx=10,pady=(4,10))
+
+        tk.Button(bot, text="  Generate IN File  ",
+                  command=self._gen_in_file,
+                  bg="#16a34a", fg="white",
+                  activebackground="#15803d", activeforeground="white",
+                  font=FONT_B, relief="flat", cursor="hand2",
+                  padx=10, pady=5).pack(side="left", padx=(0,6))
+
+        tk.Button(bot, text="  Generate CMS Excel  ",
+                  command=self._gen_cms_excel,
+                  bg="#1d4ed8", fg="white",
+                  activebackground="#1e40af", activeforeground="white",
+                  font=FONT_B, relief="flat", cursor="hand2",
+                  padx=10, pady=5).pack(side="left", padx=(0,6))
+
+        tk.Button(bot, text="  Remove Selected  ",
+                  command=self._remove,
+                  bg="#dc2626", fg="white",
+                  activebackground="#b91c1c", activeforeground="white",
+                  font=FONT_B, relief="flat", cursor="hand2",
+                  padx=8, pady=5).pack(side="left", padx=(0,6))
+
+        tk.Button(bot, text="  Close  ",
+                  command=self.destroy,
+                  bg="#6b7280", fg="white",
+                  activebackground="#4b5563", activeforeground="white",
+                  font=FONT_B, relief="flat", cursor="hand2",
+                  padx=8, pady=5).pack(side="right")
+
+    def _populate(self, recs):
+        self._tv.delete(*self._tv.get_children())
+        for i, r in enumerate(recs, 1):
+            tag = "match" if r["status"]=="MATCH" else ("even" if i%2==0 else "odd")
+            self._tv.insert("","end", iid=r["id"],
+                            values=(i, r["iccid"], r["status"]), tags=(tag,))
+        p1 = min(len(recs), 25)
+        p2 = max(0, len(recs) - 25)
+        batches = max(1, -(-len(recs) // CMS_MAX))
+        self._cnt_lbl.config(text=f"{len(recs)} ICCID(s)  |  pg1:{p1}  pg2:{p2}  |  {batches} Excel file(s)")
+        self._info_lbl.config(
+            text=f"  Remake: {len(recs)} selected     Remove (remaining): {len(self._remove_recs)}")
+
+    def _filter(self):
+        term = self._srch.get().strip()
+        if term:
+            _log("SEARCH", f"Remake Window: filter applied — '{term}'",
+                 f"Showing {len([r for r in self._records if term in r['iccid']])} results")
+        self._populate([r for r in self._records if term in r["iccid"]] if term else self._records)
+
+    def _clear_filter(self):
+        self._srch.set(""); self._populate(self._records)
+
+    def _remove(self):
+        sel = self._tv.selection()
+        if not sel: return
+        sel_ids = set(sel)
+        removed_iccids = [r["iccid"] for r in self._records if r["id"] in sel_ids]
+        self._records = [r for r in self._records if r["id"] not in sel_ids]
+        _log("SELECT", f"Removed {len(sel_ids)} ICCID(s) from remake list in window",
+             f"Removed: {', '.join(removed_iccids[:5])}{'...' if len(removed_iccids)>5 else ''}")
+        self._populate(self._records)
+
+    def _out_dir(self):
+        out = OUTPUT_PATH if os.path.isabs(OUTPUT_PATH) else os.getcwd()
+        try:   
+            os.makedirs(out, exist_ok=True)
+        except: 
+            out = os.getcwd()
+        return out
+
+    def _gen_in_file(self):
+        if not self._records:
+            messagebox.showwarning("Generate IN File","No remake ICCIDs selected.",parent=self)
+            _log("INFO", "Generate IN File cancelled — no ICCIDs selected")
+            return
+
+        init_name = f"{self._input_stem}.in"
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save IN File (Remake ICCIDs)",
+            defaultextension=".in",
+            initialfile=init_name,
+            initialdir=self._out_dir(),
+            filetypes=[("IN files","*.in"),("All files","*.*")])
+        if not path:
+            _log("FILE", "Generate IN File — user cancelled save dialog")
+            return
+
+        try:
+            # Ensure output directory exists
+            save_dir = os.path.dirname(path)
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+                
+            with open(path,"w",newline="",encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                for r in self._records:
+                    w.writerow(r.get("raw_row") or [r["iccid"]])
+            count = len(self._records)
+            sz    = os.path.getsize(path)/1024
+            self._stlbl.config(text=f"  IN File: {count} row(s) -> {os.path.basename(path)}")
+            _log("GENERATE", f"IN File generated — {count} records",
+                 f"Path: {path}  |  Size: {sz:.2f} KB  |  Mode: {self._mode}")
+            messagebox.showinfo("IN File Saved",
+                f"Remake IN File saved\n\n"
+                f"Records  : {count}\n"
+                f"File     : {path}\n"
+                f"Size     : {sz:.2f} KB", parent=self)
+            if messagebox.askyesno("Open Folder","Open output folder?",parent=self):
+                os.startfile(os.path.dirname(path))
+        except Exception as e:
+            _log("ERROR", "Failed to generate IN File", f"{path} — {e}")
+            messagebox.showerror("Error",str(e),parent=self)
+
+    def _gen_cms_excel(self):
+        if not self._records:
+            messagebox.showwarning("Generate CMS Excel","No ICCIDs to export.",parent=self)
+            _log("INFO", "Generate CMS Excel cancelled — no ICCIDs")
+            return
+
+        total   = len(self._records)
+        batches = -(-total // CMS_MAX)
+
+        _log("INFO", f"CMS Excel header dialog opened",
+             f"Total ICCIDs: {total}  |  Batches: {batches}  |  Mode: {self._mode}")
+
+        hd = CMSHeaderDialog(self, total, self._mode)
+        self.wait_window(hd)
+        if not hd.result:
+            _log("INFO", "CMS Excel generation cancelled at header dialog")
+            return
+
+        # Log header details filled
+        _log("GENERATE", "CMS header details filled by user",
+             f"SOF: {hd.result.get('sof_no','')}  "
+             f"Customer: {hd.result.get('customer_name','')}  "
+             f"Product: {hd.result.get('product_name','')}  "
+             f"EMP ID: {hd.result.get('emp_id','')}")
+
+        out  = self._out_dir()
+        excel_stem = f"{self._input_stem}_CMS-PRD-F52_Remake"
+
+        if batches == 1:
+            path = filedialog.asksaveasfilename(
+                parent=self, title="Save CMS Remake Batch Card",
+                defaultextension=".xlsx",
+                initialfile=f"{excel_stem}.xlsx",
+                initialdir=out,
+                filetypes=[("Excel","*.xlsx"),("All","*.*")])
+            if not path:
+                _log("FILE", "CMS Excel save dialog cancelled")
+                return
+            base_path = path
+        else:
+            messagebox.showinfo("Multiple Excel Files",
+                f"{total} ICCIDs will be split into {batches} Excel files "
+                f"({CMS_MAX} per file).\n\n"
+                f"Choose output folder. Files will be named:\n"
+                f"  {excel_stem}_part1.xlsx\n"
+                f"  {excel_stem}_part2.xlsx  ...",
+                parent=self)
+            folder = filedialog.askdirectory(parent=self, title="Choose Output Folder",
+                                             initialdir=out)
+            if not folder:
+                _log("FILE", "CMS Excel multi-file folder selection cancelled")
+                return
+            base_path = os.path.join(folder, f"{excel_stem}.xlsx")
+
+        saved, err = build_cms_excel_multi(self._records, self._session,
+                                           self._mode, hd.result, base_path)
+        if err:
+            _log("ERROR", "CMS Excel generation error", err)
+            messagebox.showerror("CMS Excel Error", err, parent=self)
+            if not saved: return
+
+        self._stlbl.config(text=f"  CMS Excel: {len(saved)} file(s) generated")
+        _log("GENERATE", f"CMS Excel generated — {len(saved)} file(s)  |  {total} ICCIDs",
+             f"Files: {', '.join(os.path.basename(p) for p in saved)}  "
+             f"|  Batches: {batches}  |  Mode: {self._mode}  "
+             f"|  SOF: {hd.result.get('sof_no','')}  "
+             f"|  Customer: {hd.result.get('customer_name','')}")
+
+        detail = "\n".join([f"  Part {i+1}: {os.path.basename(p)}" for i,p in enumerate(saved)])
+        pg1 = min(CMS_MAX, 25); pg2 = max(0, CMS_MAX - 25)
+        messagebox.showinfo("CMS Excel Done",
+            f"CMS-PRD-F52 Excel generated\n\n"
+            f"Total ICCIDs  : {total}\n"
+            f"Excel files   : {len(saved)}\n"
+            f"ICCIDs/file   : up to {CMS_MAX}  (pg1:{pg1} pg2:{pg2})\n\n"
+            f"Files:\n{detail}", parent=self)
+        if messagebox.askyesno("Open Folder","Open output folder?",parent=self):
+            os.startfile(os.path.dirname(saved[0]))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN APPLICATION WINDOW
+# ─────────────────────────────────────────────────────────────────────────────
+
+class RemakeToolApp(tk.Tk):
+    def __init__(self, session):
+        super().__init__()
+        self._session = session
+        self.title("Generic Remake Tool V6")
+        self.resizable(False, False)
+        self.configure(bg="#f0f0f0")
+        set_window_icon(self)
+
+        # Ensure output directory exists at startup
+        try:
+            os.makedirs(OUTPUT_PATH, exist_ok=True)
+            _log("SYSTEM", f"Output directory verified/created: {OUTPUT_PATH}")
+        except Exception as e:
+            _log("ERROR", f"Could not create output directory {OUTPUT_PATH}", str(e))
+
+        self._mode       = tk.StringVar(value="GSM 10K HALF")
+        self._input_path = tk.StringVar()
+        self._in_path    = tk.StringVar()
+        self._search_var = tk.StringVar()
+        self._reader_var = tk.StringVar()
+
+        self._all_records:    list = []
+        self._in_row_widgets: list = []
+
+        self._auto_poll      = tk.BooleanVar(value=True)
+        self._poll_after_id  = None
+        self._last_card_atr  = None
+
+        self._build_ui()
+        self._refresh_mode()
+        self._scan_readers()
+        self._start_card_poll()
+
+        # Log session start
+        _log("SYSTEM", "Application main window launched",
+             f"User1: {session['user1']} [{session['role1']}]  "
+             f"User2: {session['user2']} [{session['role2']}]")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        _log("LOGOUT", "Application closed by user",
+             f"Session ended: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        if self._poll_after_id:
+            try: self.after_cancel(self._poll_after_id)
+            except: pass
+        self.destroy()
+
+    @property
+    def _checked_records(self):
+        return [r for r in self._all_records if r.get("checked")]
+
+    # ── Banner ────────────────────────────────────────────────
+
+    def _build_banner(self):
+        bar=tk.Frame(self,bg="#1e3a5f",padx=8,pady=6); bar.pack(fill="x")
+        mid=tk.Frame(bar,bg="#1e3a5f"); mid.pack(side="left",padx=4)
+        tk.Label(mid,text="SESSION:",font=FONT_B,bg="#1e3a5f",fg="#93c5fd").pack(side="left")
+        for user,role in [(self._session["user1"],self._session["role1"]),
+                          (self._session["user2"],self._session["role2"])]:
+            c=ROLE_COLORS.get(role,"#555")
+            tk.Label(mid,text=f"  {user}  [{role}]  ",
+                     font=FONT_B,bg=c,fg="white",padx=6,pady=2).pack(side="left",padx=4)
+        right=tk.Frame(bar,bg="#1e3a5f"); right.pack(side="right")
+
+        # Activity Log button — always visible in banner
+        tk.Button(right, text="  📋 Activity Log  ",
+                  command=self._open_log_viewer,
+                  font=FONT_B, bg="#0f172a", fg="#93c5fd",
+                  activebackground="#1e293b", activeforeground="white",
+                  relief="flat", padx=8, pady=2, cursor="hand2"
+                  ).pack(side="left", padx=4)
+
+        if "Admin" in (self._session["role1"],self._session["role2"]):
+            tk.Button(right,text="  👥 Users  ", command=lambda:UserManagerDialog(self),
+                      font=FONT_B,bg="#374151",fg="white",activebackground="#4b5563",
+                      relief="flat",padx=8,pady=2,cursor="hand2").pack(side="left",padx=4)
+
+    def _open_log_viewer(self):
+        _log("INFO", "Activity Log Viewer opened by user")
+        ActivityLogViewer(self)
+
+    # ── Main UI ───────────────────────────────────────────────
+
+    def _build_ui(self):
+        PAD=dict(padx=6,pady=4); self._build_banner()
+
+        top=tk.Frame(self,bg="#f0f0f0"); top.pack(fill="x",padx=8,pady=(8,0))
+        self._pos_label=tk.Label(top,text="",font=("Segoe UI",9,"bold"),bg="#f0f0f0")
+        self._pos_label.pack(side="left",padx=(0,20))
+        for m in ("EMP","GSM 5K","GSM 10K","GSM 10K HALF"):
+            tk.Radiobutton(top,text=m,variable=self._mode,value=m,
+                           command=self._refresh_mode,
+                           bg="#f0f0f0",activebackground="#f0f0f0",
+                           font=("Segoe UI",9)).pack(side="left",padx=4)
+
+        ff=tk.Frame(self,bg="#f0f0f0"); ff.pack(fill="x",padx=8,pady=(4,0))
+        tk.Label(ff,text="Input File :",width=10,anchor="w",bg="#f0f0f0",
+                 font=("Segoe UI",9)).grid(row=0,column=0,**PAD)
+        tk.Entry(ff,textvariable=self._input_path,width=70,
+                 font=("Segoe UI",9)).grid(row=0,column=1,**PAD)
+        tk.Button(ff,text="Browse",width=8,command=self._browse_input).grid(row=0,column=2,**PAD)
+        tk.Button(ff,text="Process",width=8,command=self._process).grid(row=0,column=3,**PAD)
+        in_lbl=tk.Label(ff,text="IN File :",width=10,anchor="w",bg="#f0f0f0",font=("Segoe UI",9))
+        in_lbl.grid(row=1,column=0,**PAD)
+        in_ent=tk.Entry(ff,textvariable=self._in_path,width=70,font=("Segoe UI",9))
+        in_ent.grid(row=1,column=1,**PAD)
+        in_brw=tk.Button(ff,text="Browse",width=8,command=self._browse_in)
+        in_brw.grid(row=1,column=2,**PAD)
+        self._in_row_widgets=[in_lbl,in_ent,in_brw]
+
+        sf=tk.Frame(self,bg="#f0f0f0"); sf.pack(fill="x",padx=8,pady=(4,0))
+        tk.Label(sf,text="Search ICCID:",bg="#f0f0f0",font=("Segoe UI",9)).pack(side="left")
+        self._search_entry=tk.Entry(sf,textvariable=self._search_var,
+                                    width=24,font=("Courier New",9))
+        self._search_entry.pack(side="left",padx=4)
+        self._search_entry.bind("<Return>",lambda e:self._search())
+        tk.Button(sf,text="Search",width=7,command=self._search).pack(side="left",padx=2)
+        tk.Button(sf,text="Clear", width=5,command=self._clear_search).pack(side="left",padx=2)
+        self._reader_cb=ttk.Combobox(sf,textvariable=self._reader_var,
+                                     width=28,font=("Segoe UI",9))
+        self._reader_cb.pack(side="left",padx=10)
+        tk.Button(sf,text="Refresh",width=7,font=("Segoe UI",9),
+                  command=self._scan_readers,cursor="hand2").pack(side="left")
+        tk.Button(sf,text="Read Card",width=9,command=self._read_card).pack(side="left",padx=4)
+        tk.Checkbutton(sf,text="Auto Read",variable=self._auto_poll,
+                       bg="#f0f0f0",font=("Segoe UI",8),
+                       cursor="hand2").pack(side="left",padx=(6,0))
+        tk.Label(sf,text="(auto-reads when card inserted)",
+                 font=("Segoe UI",7,"italic"),bg="#f0f0f0",fg="#6b7280"
+                 ).pack(side="left",padx=2)
+        self._srch_info=tk.Label(self,text="",font=FONT,bg="#f0f0f0",fg="#1d4ed8")
+        self._srch_info.pack(anchor="w",padx=12)
+
+        ttk.Separator(self,orient="horizontal").pack(fill="x",padx=8,pady=4)
+
+        lf=tk.Frame(self,bg="#f0f0f0"); lf.pack(fill="both",expand=True,padx=8)
+
+        ll=tk.Frame(lf,bg="#f0f0f0"); ll.grid(row=0,column=0,sticky="w",pady=(0,2))
+        tk.Label(ll,text="Loaded ICCIDs  ",font=FONT_B,bg="#f0f0f0",fg="#374151").pack(side="left")
+        tk.Label(ll,text="(click ☑ col or >> to select for remake)",
+                 font=("Segoe UI",8,"italic"),bg="#f0f0f0",fg="#6b7280").pack(side="left")
+
+        tk.Label(lf,text="Selected for Remake  (right panel)",
+                 font=FONT_B,bg="#f0f0f0",fg="#374151").grid(row=0,column=3,sticky="w",pady=(0,2))
+
+        self._ltree=make_left_tree(lf,height=14)
+        self._rtree=make_right_tree(lf,height=14)
+        lsb=ttk.Scrollbar(lf,orient="vertical",command=self._ltree.yview)
+        rsb=ttk.Scrollbar(lf,orient="vertical",command=self._rtree.yview)
+        self._ltree.configure(yscrollcommand=lsb.set)
+        self._rtree.configure(yscrollcommand=rsb.set)
+        self._ltree.grid(row=1,column=0,sticky="nsew"); lsb.grid(row=1,column=1,sticky="ns")
+
+        af=tk.Frame(lf,bg="#f0f0f0"); af.grid(row=1,column=2,padx=8)
+        tk.Button(af,text=">>",width=5,command=self._move_right).pack(pady=(40,6))
+        tk.Button(af,text="<<",width=5,command=self._move_left).pack(pady=(0,6))
+        tk.Button(af,text="Open",width=5,font=("Segoe UI",7),
+                  command=self._open_remake_win).pack()
+
+        self._rtree.grid(row=1,column=3,sticky="nsew"); rsb.grid(row=1,column=4,sticky="ns")
+        lf.columnconfigure(0,weight=1); lf.columnconfigure(3,weight=1)
+
+        self._ltree.bind("<ButtonRelease-1>", self._on_ltree_click)
+        self._ltree.heading("chk", text="☑", command=self._toggle_all_check)
+
+        bot=tk.Frame(self,bg="#f0f0f0"); bot.pack(fill="x",padx=8,pady=6)
+        tk.Button(bot,text="Check All",  width=10,command=self._check_all).pack(side="left",padx=4)
+        tk.Button(bot,text="Uncheck All",width=11,command=self._uncheck_all).pack(side="left",padx=4)
+        self._lcnt=tk.Label(bot,text="-",bg="#f0f0f0",font=FONT); self._lcnt.pack(side="left",padx=10)
+        self._rcnt=tk.Label(bot,text="-",bg="#f0f0f0",font=FONT); self._rcnt.pack(side="left",padx=4)
+
+        tk.Button(bot,text="Open Remake Window",width=18,
+                  command=self._open_remake_win).pack(side="left",padx=10)
+
+        # Activity Log shortcut button in bottom bar
+        tk.Button(bot, text="📋 Log", width=8,
+                  command=self._open_log_viewer,
+                  bg="#0f172a", fg="#93c5fd",
+                  font=FONT, relief="flat", cursor="hand2",
+                  pady=3).pack(side="left", padx=4)
+
+        tk.Button(bot,text="Close",width=8,command=self._on_close).pack(side="right",padx=4)
+
+        pp=tk.Frame(self,bg="#f0f0f0"); pp.pack(fill="x",padx=8,pady=(0,2))
+        tk.Label(pp,text="  OUTPUT:",bg="#f0f0f0",font=FONT_B).pack(side="left")
+        tk.Label(pp,text=OUTPUT_PATH,bg="#f0f0f0",
+                 font=("Courier New",9),fg="#444").pack(side="left",padx=4)
+        tp=tk.Frame(self,bg="#fef3c7",padx=8,pady=3); tp.pack(fill="x")
+        tk.Label(tp,text="  CMS TEMPLATE:",bg="#fef3c7",font=FONT_B,fg="#92400e").pack(side="left")
+        tk.Label(tp,text=MASTER_EXCEL_PATH,bg="#fef3c7",
+                 font=("Courier New",9),fg="#374151").pack(side="left",padx=6)
+
+        # Log file path strip
+        lp = tk.Frame(self, bg="#f0fdf4", padx=8, pady=3); lp.pack(fill="x")
+        tk.Label(lp, text="  ACTIVITY LOG (READ-ONLY):", bg="#f0fdf4", font=FONT_B, fg="#166534"
+                 ).pack(side="left")
+        tk.Label(lp, text=LOG_FILE, bg="#f0fdf4",
+                 font=("Courier New",9), fg="#374151").pack(side="left", padx=6)
+
+    # ── Mode ─────────────────────────────────────────────────
+
+    def _refresh_mode(self):
+        mode=self._mode.get()
+        self._pos_label.config(text=f"InputFile ICCID Pos:  {ICCID_POSITIONS.get(mode,0)}")
+        if mode=="GSM 10K HALF":
+            for w in self._in_row_widgets: w.grid()
+        else:
+            for w in self._in_row_widgets: w.grid_remove()
+        _log("INFO", f"Mode changed to: {mode}",
+             f"ICCID position: {ICCID_POSITIONS.get(mode,0)}")
+
+    # ── Browse ────────────────────────────────────────────────
+
+    def _browse_input(self):
+        p=filedialog.askopenfilename(filetypes=[("CSV/TXT","*.csv *.txt"),("All","*.*")])
+        if p:
+            self._input_path.set(p)
+            _log("FILE", "Input file selected", p)
+
+    def _browse_in(self):
+        p=filedialog.askopenfilename(filetypes=[("CSV/TXT","*.csv *.txt"),("All","*.*")])
+        if p:
+            self._in_path.set(p)
+            _log("FILE", "IN file selected", p)
+
+    # ── Process ───────────────────────────────────────────────
+
+    def _process(self):
+        path=self._input_path.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("Input File","Select a valid Input File first.")
+            _log("INFO", "Process clicked — no valid input file selected")
+            return
+        mode = self._mode.get()
+        pos=ICCID_POSITIONS.get(mode, 0)
+        _log("FILE", f"Processing input file — Mode: {mode}  ICCID pos: {pos}",
+             os.path.basename(path))
+        records=parse_input_file(path, pos)
+        match_count = 0
+        if mode=="GSM 10K HALF":
+            in_path=self._in_path.get().strip()
+            if in_path and os.path.isfile(in_path):
+                allowed=parse_in_file(in_path)
+                for r in records:
+                    r["status"]="MATCH" if r["iccid"] in allowed else "PENDING"
+                match_count = sum(1 for r in records if r["status"]=="MATCH")
+                _log("FILE", f"IN file matched — {match_count} of {len(records)} ICCIDs matched",
+                     os.path.basename(in_path))
+        self._all_records=records
+        self._search_var.set("")
+        self._srch_info.config(text=f"  Loaded {len(records)} records.  Click ☑ or >> to select for remake.")
+        _log("FILE", f"Input file processed — {len(records)} records loaded",
+             f"File: {os.path.basename(path)}  |  Mode: {mode}  |  MATCH: {match_count}  |  PENDING: {len(records)-match_count}")
+        self._refresh_trees()
+
+    # ── Tree refresh ──────────────────────────────────────────
+
+    def _refresh_trees(self, highlight_ids=None):
+        fill_left_tree(self._ltree, self._all_records, highlight_ids=highlight_ids)
+        fill_right_tree(self._rtree, self._checked_records)
+        self._update_counts()
+
+    def _update_counts(self):
+        chk = len(self._checked_records)
+        tot = len(self._all_records)
+        rem = tot - chk
+        self._lcnt.config(text=f"Total: {tot}  |  Checked: {chk}")
+        self._rcnt.config(text=f"Remaining: {rem}")
+
+    # ── Checkbox interactions ─────────────────────────────────
+
+    def _on_ltree_click(self, event):
+        col = self._ltree.identify_column(event.x)
+        iid = self._ltree.identify_row(event.y)
+        if iid and col == "#1":
+            for r in self._all_records:
+                if r["id"] == iid:
+                    was = r.get("checked", False)
+                    r["checked"] = not was
+                    _log("SELECT",
+                         f"ICCID {'unchecked' if was else 'checked'}: {r['iccid']}",
+                         f"ID: {r['id']}  Status: {r['status']}")
+                    break
+            self._refresh_trees()
+
+    def _toggle_all_check(self):
+        visible_iids = set(self._ltree.get_children())
+        if not visible_iids: return
+        visible_recs = [r for r in self._all_records if r["id"] in visible_iids]
+        all_checked  = all(r.get("checked") for r in visible_recs)
+        new_state = not all_checked
+        for r in visible_recs:
+            r["checked"] = new_state
+        _log("SELECT",
+             f"Toggle all visible: {'checked' if new_state else 'unchecked'} {len(visible_recs)} ICCIDs",
+             f"Visible count: {len(visible_recs)}")
+        self._refresh_trees()
+
+    def _check_all(self):
+        visible_iids = set(self._ltree.get_children())
+        count = 0
+        for r in self._all_records:
+            if r["id"] in visible_iids:
+                r["checked"] = True; count += 1
+        _log("SELECT", f"Check All — {count} ICCIDs checked",
+             f"Total loaded: {len(self._all_records)}")
+        self._refresh_trees()
+
+    def _uncheck_all(self):
+        count = sum(1 for r in self._all_records if r.get("checked"))
+        for r in self._all_records:
+            r["checked"] = False
+        _log("SELECT", f"Uncheck All — {count} ICCIDs unchecked")
+        self._refresh_trees()
+
+    # ── Move right ────────────────────────────────────────────
+
+    def _move_right(self):
+        sel = self._ltree.selection()
+        if not sel:
+            messagebox.showinfo("Select",
+                "Highlight rows in the left panel then click >>\n"
+                "(or click the ☑ checkbox to toggle individual rows).")
+            return
+        changed = 0
+        added_iccids = []
+        for iid in sel:
+            for r in self._all_records:
+                if r["id"] == iid and not r.get("checked"):
+                    r["checked"] = True; changed += 1
+                    added_iccids.append(r["iccid"])
+                    break
+        if changed:
+            _log("SELECT", f">> Added {changed} ICCID(s) to remake selection",
+                 f"ICCIDs: {', '.join(added_iccids[:5])}{'...' if len(added_iccids)>5 else ''}")
+        self._refresh_trees()
+        if changed:
+            self._srch_info.config(text=f"  {changed} ICCID(s) added to remake selection.")
+
+    # ── Move left ─────────────────────────────────────────────
+
+    def _move_left(self):
+        sel = self._rtree.selection()
+        if not sel: return
+        removed_iccids = []
+        for iid in sel:
+            for r in self._all_records:
+                if r["id"] == iid:
+                    r["checked"] = False
+                    removed_iccids.append(r["iccid"])
+                    break
+        _log("SELECT", f"<< Removed {len(sel)} ICCID(s) from remake selection",
+             f"ICCIDs: {', '.join(removed_iccids[:5])}{'...' if len(removed_iccids)>5 else ''}")
+        self._refresh_trees()
+
+    # ── Open Remake Window ────────────────────────────────────
+
+    def _open_remake_win(self):
+        checked = self._checked_records
+        if not checked:
+            messagebox.showinfo("No Selection",
+                "No ICCIDs selected for remake.\n\n"
+                "Use the ☑ checkboxes or >> to select ICCIDs first.")
+            _log("INFO", "Open Remake Window — no ICCIDs selected")
+            return
+        stem = os.path.splitext(os.path.basename(
+            self._input_path.get().strip()))[0] or "remake"
+        _log("INFO", f"Opening Remake Window — {len(checked)} selected ICCIDs",
+             f"Mode: {self._mode.get()}  |  Input stem: {stem}")
+        RemakeWindow(self, checked, self._all_records, self._session,
+                     mode=self._mode.get(), input_stem=stem)
+
+    # ── Search ────────────────────────────────────────────────
+
+    def _search(self):
+        term = self._search_var.get().strip()
+        if not term:
+            self._clear_search(); return
+
+        filtered = [r for r in self._all_records if term in r["iccid"]]
+        hit_ids = {r["id"] for r in filtered}
+        fill_left_tree(self._ltree, self._all_records, highlight_ids=hit_ids)
+        if filtered:
+            try:
+                self._ltree.see(filtered[0]["id"])
+                self._ltree.selection_set(filtered[0]["id"])
+            except Exception:
+                pass
+
+        _log("SEARCH", f"ICCID search: '{term}' — {len(filtered)} match(es) found",
+             f"Total records: {len(self._all_records)}")
+
+        if not filtered:
+            self._srch_info.config(
+                text=f"  Search '{term}': No matches found in {len(self._all_records)} records.")
+            return
+
+        iccid_list = "\n".join(f"  {r['iccid']}  [{r['status']}]" for r in filtered[:20])
+        more = f"\n  ... and {len(filtered)-20} more" if len(filtered)>20 else ""
+        if messagebox.askyesno(
+            "Confirm Add to Remake",
+            f"Search '{term}' found {len(filtered)} ICCID(s):\n\n"
+            f"{iccid_list}{more}\n\n"
+            f"Add these to remake selection (right panel)?",
+            parent=self):
+            for r in filtered:
+                r["checked"] = True
+            _log("SELECT", f"Search result added to remake: '{term}' — {len(filtered)} ICCID(s)",
+                 f"ICCIDs: {', '.join(r['iccid'] for r in filtered[:5])}{'...' if len(filtered)>5 else ''}")
+            self._refresh_trees(highlight_ids=hit_ids)
+            self._srch_info.config(
+                text=f"  Search '{term}': {len(filtered)} ICCID(s) added to remake.")
+        else:
+            _log("SEARCH", f"Search result NOT added to remake: '{term}' — {len(filtered)} highlighted only")
+            self._srch_info.config(
+                text=f"  Search '{term}': {len(filtered)} match(es) highlighted — not added.")
+
+    def _clear_search(self):
+        self._search_var.set("")
+        fill_left_tree(self._ltree, self._all_records, highlight_ids=None)
+        self._srch_info.config(text="")
+
+    # ── Smart-card ────────────────────────────────────────────
+
+    def _start_card_poll(self):
+        self._poll_card()
+
+    def _poll_card(self):
+        POLL_MS = 800
+        if not SMARTCARD_OK or not self._auto_poll.get():
+            self._poll_after_id = self.after(POLL_MS, self._poll_card)
+            return
+
+        rdr = self._reader_var.get().strip()
+        if not rdr or rdr == "(no reader detected)":
+            self._poll_after_id = self.after(POLL_MS, self._poll_card)
+            return
+
+        try:
+            readers_list = sc_readers()
+            found = [r for r in readers_list if str(r) == rdr]
+            if not found:
+                self._last_card_atr = None
+                self._poll_after_id = self.after(POLL_MS, self._poll_card)
+                return
+
+            conn = found[0].createConnection()
+            try:
+                conn.connect()
+                atr = conn.getATR()
+                conn.disconnect()
+                atr_str = str(atr)
+                if atr_str != self._last_card_atr:
+                    self._last_card_atr = atr_str
+                    _log("CARD", f"Card detected (auto-poll) — ATR changed",
+                         f"Reader: {rdr}")
+                    self.after(200, self._read_card)
+            except Exception:
+                self._last_card_atr = None
+        except Exception:
+            pass
+
+        self._poll_after_id = self.after(POLL_MS, self._poll_card)
+
+    def _scan_readers(self):
+        found=detect_readers()
+        if found:
+            self._reader_cb["values"]=found; self._reader_var.set(found[0])
+            _log("CARD", f"Smart-card readers scanned — {len(found)} found",
+                 f"Readers: {', '.join(found)}")
+        else:
+            self._reader_cb["values"]=["(no reader detected)"]
+            self._reader_var.set("(no reader detected)")
+            _log("CARD", "Smart-card readers scanned — none found")
+
+    def _read_card(self):
+        rdr=self._reader_var.get().strip()
+        if not rdr or rdr=="(no reader detected)":
+            messagebox.showwarning("Read Card","No reader detected.")
+            _log("CARD", "Card read attempted — no reader selected")
+            return
+        _log("CARD", f"Reading ICCID from card reader", f"Reader: {rdr}")
+        iccid,err=read_iccid_from_reader(rdr)
+        if err:
+            _log("ERROR", f"Card read FAILED", f"Reader: {rdr}  |  Error: {err}")
+            messagebox.showerror("Read Card",err); return
+
+        _log("CARD", f"Card ICCID read successfully: {iccid}", f"Reader: {rdr}")
+
+        self._search_var.set(iccid)
+        matched = [r for r in self._all_records if iccid in r["iccid"]]
+
+        hit_ids = {r["id"] for r in matched}
+        fill_left_tree(self._ltree, self._all_records, highlight_ids=hit_ids)
+
+        if matched:
+            try:
+                self._ltree.see(matched[0]["id"])
+                self._ltree.selection_set(matched[0]["id"])
+            except Exception:
+                pass
+
+        if not matched:
+            _log("CARD", f"Card ICCID not matched in loaded file: {iccid}",
+                 f"Loaded records: {len(self._all_records)}")
+            self._srch_info.config(
+                text=f"  Card ICCID: {iccid}  -- No matching record in loaded file.")
+            messagebox.showinfo("Read Card",
+                f"ICCID read from card:\n\n{iccid}\n\n"
+                "No matching record found in loaded file.")
+            return
+
+        iccid_list = "\n".join(f"  {r['iccid']}  [{r['status']}]" for r in matched[:10])
+        more = f"\n  ... and {len(matched)-10} more" if len(matched)>10 else ""
+
+        if messagebox.askyesno(
+            "Confirm Card ICCID",
+            f"Card Reader ICCID:\n\n  {iccid}\n\n"
+            f"Matched {len(matched)} record(s) in file:\n"
+            f"{iccid_list}{more}\n\n"
+            f"Add to remake selection and open Remake Window?",
+            parent=self):
+            for r in matched:
+                r["checked"] = True
+            _log("CARD", f"Card ICCID added to remake: {iccid}  ({len(matched)} record(s))",
+                 f"Reader: {rdr}  |  Matched records: {len(matched)}")
+            self._refresh_trees()
+            self._srch_info.config(
+                text=f"  Card ICCID: {iccid}  --  {len(matched)} record(s) added to remake.")
+            stem = os.path.splitext(os.path.basename(
+                self._input_path.get().strip()))[0] or "remake"
+            RemakeWindow(self, self._checked_records, self._all_records,
+                         self._session, mode=self._mode.get(),
+                         card_iccid=iccid, input_stem=stem)
+        else:
+            _log("CARD", f"Card ICCID highlighted but NOT added: {iccid}",
+                 f"Reader: {rdr}  |  Matched: {len(matched)}")
+            self._srch_info.config(
+                text=f"  Card ICCID: {iccid}  -- highlighted in amber (not added).")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    seed_defaults()
+    _log("SYSTEM", "Application starting up",
+         f"Timestamp: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    root=tk.Tk(); root.withdraw()
+    set_window_icon(root)
+    dlg=DualLoginDialog(root,"Generic Remake Tool V6 -- Login")
+    root.wait_window(dlg)
+    if not dlg.result:
+        _log("SYSTEM", "Application exited — login cancelled or closed")
+        root.destroy(); return
+    session=dlg.result
+    ActivityLogger.set_session(session)
+    root.destroy()
+    RemakeToolApp(session).mainloop()
+    _log("SYSTEM", "Application mainloop ended")
+
+if __name__=="__main__":
+    main()
