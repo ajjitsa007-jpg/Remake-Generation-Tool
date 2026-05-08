@@ -563,7 +563,7 @@ Unauthorized distribution or modification may be restricted according to organiz
 
 # 👨‍💻 Author
 
-Generic Remake Tool V6 Development Team
+Ajitkumar Patil
 
 ---
 
@@ -572,7 +572,7 @@ Generic Remake Tool V6 Development Team
 For issues, enhancements, or deployment support:
 
 ```text
-support@yourcompany.com
+ajitdp007@gmail.com
 ```
 
 ---
